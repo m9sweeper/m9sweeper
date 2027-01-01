@@ -1,0 +1,39 @@
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8scontainerlimits
+  annotations:
+    description: Requires containers to define CPU and memory limits.
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sContainerLimits
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            cpu:
+              type: string
+            memory:
+              type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      code:
+        - engine: Rego
+          source:
+            version: "v1"
+            rego: |
+              package k8scontainerlimits
+
+              violation contains {"msg": msg} if {
+                some container in input.review.object.spec.containers
+                not container.resources.limits.cpu
+                msg := sprintf("container <%v> has no CPU limit", [container.name])
+              }
+
+              violation contains {"msg": msg} if {
+                some container in input.review.object.spec.containers
+                not container.resources.limits.memory
+                msg := sprintf("container <%v> has no memory limit", [container.name])
+              }

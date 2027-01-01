@@ -1,7 +1,24 @@
+# IDE & OS
 .idea/
-**/.DS_Store
 **/.idea
-dash/backend/.env*
-!backend/.env.sample
-docker-compose/.env
+**/.DS_Store
+Thumbs.db
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Frontend & Docs
+/frontend/node_modules/
+/frontend/dist/
+/docs/dist/
+/docs/site/
+
+# Tests & Local State
+/tests/e2e/node_modules/
+/tests/e2e/playwright-report/
+/tests/e2e/test-results/
+.env
+.env.local
 docker-compose.*.yml
+*.log

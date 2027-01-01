@@ -1,0 +1,38 @@
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8sallowedrepos
+  annotations:
+    description: Restricts container images to begin with an approved registry prefix.
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sAllowedRepos
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            repos:
+              type: array
+              items:
+                type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      code:
+        - engine: Rego
+          source:
+            version: "v1"
+            rego: |
+              package k8sallowedrepos
+
+              violation contains {"msg": msg} if {
+                some container in input.review.object.spec.containers
+                not any_prefix(container.image, input.parameters.repos)
+                msg := sprintf("container <%v> has an invalid image repo <%v>", [container.name, container.image])
+              }
+
+              any_prefix(image, prefixes) if {
+                some prefix in prefixes
+                startswith(image, prefix)
+              }

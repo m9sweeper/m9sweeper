@@ -1,0 +1,62 @@
+# Seed users & groups for automated 14-field LDAP integration tests
+dn: uid=aliceuser,dc=example,dc=org
+objectClass: inetOrgPerson
+cn: Alice Superadminuser
+sn: Superadminuser
+givenName: Alice
+displayName: Alice
+mail: alice.superadminuser@example.org
+uid: aliceuser
+userPassword: password123
+
+dn: uid=bobuser,dc=example,dc=org
+objectClass: inetOrgPerson
+cn: Bob Adminuser
+sn: Adminuser
+givenName: Bob
+displayName: Bob
+mail: bob.adminuser@example.org
+uid: bobuser
+userPassword: password123
+
+dn: uid=charlieuser,dc=example,dc=org
+objectClass: inetOrgPerson
+cn: Charlie Readonlyuser
+sn: Readonlyuser
+givenName: Charlie
+displayName: Charlie
+mail: charlie.readonlyuser@example.org
+uid: charlieuser
+userPassword: password123
+
+dn: uid=daveuser,dc=example,dc=org
+objectClass: inetOrgPerson
+cn: Dave Defaultuser
+sn: Defaultuser
+givenName: Dave
+displayName: Dave
+mail: dave.defaultuser@example.org
+uid: daveuser
+userPassword: password123
+
+dn: ou=groups,dc=example,dc=org
+objectClass: organizationalUnit
+ou: groups
+
+dn: cn=superadmins,ou=groups,dc=example,dc=org
+objectClass: posixGroup
+gidNumber: 1001
+cn: superadmins
+memberUid: aliceuser
+
+dn: cn=admins,ou=groups,dc=example,dc=org
+objectClass: posixGroup
+gidNumber: 1002
+cn: admins
+memberUid: bobuser
+
+dn: cn=readonlyusers,ou=groups,dc=example,dc=org
+objectClass: posixGroup
+gidNumber: 1003
+cn: readonlyusers
+memberUid: charlieuser

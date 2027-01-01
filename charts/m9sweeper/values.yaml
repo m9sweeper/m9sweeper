@@ -1,0 +1,148 @@
+global:
+  baseUrl: "http://m9sweeper-dash.m9sweeper-system.svc:3000"
+  encryptionKey: "replace-with-32-byte-random-secret"
+  apiKey: ""
+  postgres:
+    enabled: true
+    image: "postgres:19-alpine"
+    pullPolicy: IfNotPresent
+    host: "m9sweeper-postgres"
+    port: "5432"
+    database: "m9sweeper"
+    username: "m9sweeper"
+    password: "m9sweeper_change_me"
+    # Low-memory PostgreSQL defaults tuned to fit comfortably within the 512Mi pod limit.
+    config:
+      sharedBuffers: "64MB"
+      workMem: "4MB"
+      maintenanceWorkMem: "32MB"
+      maxConnections: 50
+    storage:
+      dataSizeLimit: "2Gi"
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 1000m
+        memory: 512Mi
+
+dash:
+  replicas: 1
+  image:
+    registry: ghcr.io
+    repository: m9sweeper/dash
+    tag: "2.0.0-alpha.1"
+    pullPolicy: IfNotPresent
+  tokioWorkerThreads: 2
+  dbMaxConnections: 15
+  cronEnabled: true
+  admissionDefaultAction: "deny"
+  tmpSizeLimit: "128Mi"
+  # Measured idle RSS is ~2-10Mi; 256Mi limit provides burst headroom for concurrent
+  # Argon2id logins (~19Mi each), large CycloneDX SBOM uploads, and 10k-row CSV exports.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 32Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  init:
+    clusterGroupName: "default-cluster-group"
+    clusterName: "default-cluster"
+    superAdminEmail: "super.admin@m9sweeper.io"
+    superAdminPassword: "ChangeMeImmediately!2026"
+  ingress:
+    enabled: false
+    className: "nginx"
+    hosts: []
+    tls: []
+  gatewayApi:
+    enabled: false
+    parentRefs: []
+    hostnames: []
+  istio:
+    enabled: false
+    mtlsMode: "PERMISSIVE"
+  validatingWebhook:
+    enabled: false
+    failurePolicy: "Ignore"
+    certManager:
+      enabled: false
+      issuerName: "selfsigned-issuer"
+      issuerKind: "ClusterIssuer"
+  falco:
+    bulkhead: false
+    replicas: 1
+    tokioWorkerThreads: 2
+    dbMaxConnections: 10
+    tmpSizeLimit: "64Mi"
+    # Measured idle RSS is ~1-6Mi (no cron, no Argon2id, no K8s API sync).
+    resources:
+      requests:
+        cpu: 25m
+        memory: 16Mi
+      limits:
+        cpu: 500m
+        memory: 128Mi
+  gatekeeper:
+    # Explicit least-privilege list of Gatekeeper Constraint CRD resources managed by m9-dash.
+    # Add custom ConstraintTemplate plural names here if deploying third-party templates.
+    constraintResources:
+      - k8srequiredlabels
+      - k8sallowedrepos
+      - k8sdisallowedtags
+      - k8scontainerlimits
+      - k8spspprivilegedcontainer
+
+trawler:
+  replicas: 1
+  # Default 1 avoids doubling Trivy Go heap spikes inside a single pod; scale via `replicas`
+  # or raise `resources.limits.memory` / `goMemLimit` if increasing `parallelScanners`.
+  parallelScanners: 1
+  tokioWorkerThreads: 2
+  trivyDbTtlHours: 6
+  maxScanCacheMb: 512
+  skipJavaDb: false
+  # Point at a shared `trivy server` URL to drop trawler memory limits to ~512Mi per replica.
+  trivyServerUrl: ""
+  # Soft Go GC target (~78% of 1536Mi limit) preventing BoltDB/heap OOMKills on large images.
+  goMemLimit: "1200MiB"
+  goMaxProcs: 1
+  # Uncompressed Trivy vulnerability DB is ~1.9Gi on disk (~3.8Gi peak during TTL refresh).
+  cacheSizeLimit: "4Gi"
+  image:
+    registry: ghcr.io
+    repository: m9sweeper/trawler
+    tag: "2.0.0-alpha.1"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1536Mi
+
+trivyK8s:
+  enabled: true
+  schedule: "0 2 * * *"
+  clusterId: 1
+  skipJavaDb: false
+  trivyServerUrl: ""
+  goMemLimit: "1200MiB"
+  goMaxProcs: 1
+  cacheSizeLimit: "4Gi"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 3600
+  backoffLimit: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1536Mi

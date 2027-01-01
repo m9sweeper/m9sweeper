@@ -1,0 +1,68 @@
+# cargo-deny policy for m9sweeper v2
+# Enforces minimal dependencies, pure-Rust TLS (no OpenSSL), and clean licenses.
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+ignore = [
+    # Informational unmaintained notice (0 CVEs); retained while sqlx-postgres uses chrono
+    "RUSTSEC-2026-0543",
+]
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # Pure-Rust TLS only (rustls) — ban OpenSSL & native-tls
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "native-tls" },
+    # Ban RabbitMQ clients (PostgreSQL SKIP LOCKED is used instead)
+    { name = "lapin" },
+    { name = "amqprs" },
+    # Ban monolithic AWS SDK crates (use lightweight SigV4 + reqwest)
+    { name = "aws-sdk-ecr" },
+    { name = "aws-sdk-s3" },
+    { name = "aws-config" },
+    # Ban unnecessary heavy/unsafe/deprecated crates replaced by lean in-house pure-Rust modules
+    { name = "kube" },
+    { name = "k8s-openapi" },
+    { name = "jsonwebtoken" },
+    { name = "utoipa" },
+    { name = "rust-embed" },
+    { name = "prometheus-client" },
+    { name = "clap" },
+    { name = "croner" },
+    { name = "lettre" },
+    { name = "ldap3" },
+    { name = "serde_yaml_ng" },
+    { name = "unsafe-libyaml" },
+    { name = "rustls-pemfile" },
+    { name = "chacha20poly1305" },
+    { name = "sqlx" },
+    { name = "sqlx-mysql" },
+    { name = "sqlx-sqlite" },
+    { name = "sqlx-macros" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

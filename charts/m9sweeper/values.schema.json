@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "m9sweeper v2 Helm Values Schema",
+  "type": "object",
+  "required": ["global", "dash", "trawler"],
+  "definitions": {
+    "resourceSpec": {
+      "type": "object",
+      "properties": {
+        "requests": {
+          "type": "object",
+          "properties": {
+            "cpu": { "type": ["string", "number"] },
+            "memory": { "type": "string" },
+            "ephemeral-storage": { "type": "string" }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "cpu": { "type": ["string", "number"] },
+            "memory": { "type": "string" },
+            "ephemeral-storage": { "type": "string" }
+          }
+        }
+      }
+    }
+  },
+  "properties": {
+    "global": {
+      "type": "object",
+      "required": ["baseUrl", "encryptionKey", "postgres"],
+      "properties": {
+        "baseUrl": { "type": "string", "minLength": 1 },
+        "encryptionKey": { "type": "string", "minLength": 16 },
+        "apiKey": { "type": "string" },
+        "postgres": {
+          "type": "object",
+          "required": ["host", "port", "database", "username", "password"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "image": { "type": "string", "minLength": 1 },
+            "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] },
+            "host": { "type": "string" },
+            "port": { "type": "string" },
+            "database": { "type": "string" },
+            "username": { "type": "string" },
+            "password": { "type": "string" },
+            "config": {
+              "type": "object",
+              "properties": {
+                "sharedBuffers": { "type": "string" },
+                "workMem": { "type": "string" },
+                "maintenanceWorkMem": { "type": "string" },
+                "maxConnections": { "type": "integer", "minimum": 10, "maximum": 1000 }
+              }
+            },
+            "storage": {
+              "type": "object",
+              "properties": {
+                "dataSizeLimit": { "type": "string" }
+              }
+            },
+            "resources": { "$ref": "#/definitions/resourceSpec" }
+          }
+        }
+      }
+    },
+    "dash": {
+      "type": "object",
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 1 },
+        "tokioWorkerThreads": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "dbMaxConnections": { "type": "integer", "minimum": 1, "maximum": 200 },
+        "cronEnabled": { "type": "boolean" },
+        "admissionDefaultAction": { "type": "string", "enum": ["allow", "deny"] },
+        "tmpSizeLimit": { "type": "string" },
+        "resources": { "$ref": "#/definitions/resourceSpec" },
+        "falco": {
+          "type": "object",
+          "properties": {
+            "bulkhead": { "type": "boolean" },
+            "replicas": { "type": "integer", "minimum": 1 },
+            "tokioWorkerThreads": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "dbMaxConnections": { "type": "integer", "minimum": 1, "maximum": 200 },
+            "tmpSizeLimit": { "type": "string" },
+            "resources": { "$ref": "#/definitions/resourceSpec" }
+          }
+        }
+      }
+    },
+    "trawler": {
+      "type": "object",
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 0 },
+        "parallelScanners": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "tokioWorkerThreads": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "trivyDbTtlHours": { "type": "integer", "minimum": 1, "maximum": 168 },
+        "maxScanCacheMb": { "type": "integer", "minimum": 64, "maximum": 65536 },
+        "skipJavaDb": { "type": "boolean" },
+        "trivyServerUrl": { "type": "string" },
+        "goMemLimit": { "type": "string" },
+        "goMaxProcs": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "cacheSizeLimit": { "type": "string" },
+        "resources": { "$ref": "#/definitions/resourceSpec" }
+      }
+    },
+    "trivyK8s": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "schedule": { "type": "string" },
+        "clusterId": { "type": "integer", "minimum": 1 },
+        "skipJavaDb": { "type": "boolean" },
+        "trivyServerUrl": { "type": "string" },
+        "goMemLimit": { "type": "string" },
+        "goMaxProcs": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "cacheSizeLimit": { "type": "string" },
+        "successfulJobsHistoryLimit": { "type": "integer", "minimum": 0 },
+        "failedJobsHistoryLimit": { "type": "integer", "minimum": 0 },
+        "activeDeadlineSeconds": { "type": "integer", "minimum": 60 },
+        "ttlSecondsAfterFinished": { "type": "integer", "minimum": 0 },
+        "backoffLimit": { "type": "integer", "minimum": 0 },
+        "resources": { "$ref": "#/definitions/resourceSpec" }
+      }
+    }
+  }
+}

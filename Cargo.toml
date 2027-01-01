@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/m9-shared",
+    "crates/m9-dash",
+    "crates/m9-trawler",
+]
+
+[workspace.package]
+version = "2.0.0-alpha.1"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.100.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[workspace.dependencies]
+m9-shared = { path = "crates/m9-shared" }
+
+# Audited minimal core (pure Rust, zero OpenSSL, zero C-transpiled YAML, zero umbrella sqlx)
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "process", "signal", "time", "fs"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "multipart", "query", "tokio", "form"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "http1", "http2", "server-auto"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tower = { version = "0.5", default-features = false, features = ["util", "limit"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+sqlx-core = { version = "0.9", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "chrono", "uuid", "json"] }
+sqlx-postgres = { version = "0.9", default-features = false, features = ["chrono", "uuid", "json"] }
+
+# Serialization & time
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+# Audited pure-Rust crypto (consolidated onto ring + argon2)
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
+ring = "0.17"
+base64 = "0.22"
+
+# Observability (no regex/env-filter bloat)
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
+
+# Testing
+proptest = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = "z"

@@ -1,0 +1,5 @@
+# Trivy repository policy configuration for m9sweeper v2
+# Explicitly authorizes ghcr.io (GitHub Container Registry) for KSV-0125 without disabling the check.
+rego:
+  data:
+    - trivy-config-data

@@ -1,0 +1,72 @@
+name: Publish Docs to GitHub Pages
+
+# Compiles plain Markdown (docs/content/*.md) to a zero-framework static HTML site
+# via docs/build.mjs (~70ms, zero npm dependencies) and publishes it to gh-pages
+# while strictly preserving Helm repository files (index.yaml, *.tgz, artifacthub-repo.yml).
+
+on:
+  push:
+    branches: ['main']
+    paths:
+      - 'docs/content/**'
+      - 'docs/build.mjs'
+      - 'docs/assets/**'
+      - 'docs/static/**'
+      - 'assets/logo.png'
+      - '.github/workflows/docs.yaml'
+  workflow_dispatch:
+
+concurrency:
+  group: gh-pages-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish-docs:
+    name: Compile Markdown Docs & Publish to gh-pages
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          path: src
+
+      - name: Setup Node.js 24 (stdlib only, zero npm install)
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Validate & compile Markdown docs to static HTML site
+        working-directory: src
+        run: |
+          node docs/build.mjs --check
+          node docs/build.mjs --site
+          ls -lh docs/site/
+
+      - name: Checkout gh-pages branch
+        uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+          path: gh-pages
+          fetch-depth: 1
+
+      - name: Sync compiled docs into gh-pages (preserving Helm index.yaml, *.tgz, artifacthub-repo.yml)
+        run: |
+          rm -rf gh-pages/guides gh-pages/media
+          rm -f gh-pages/index.html gh-pages/styles.css gh-pages/app.js gh-pages/search-index.json
+          cp -r src/docs/site/. gh-pages/
+
+      - name: Commit & push updated docs site if changed
+        working-directory: gh-pages
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .nojekyll index.html styles.css app.js search-index.json guides media
+          if git diff --cached --quiet; then
+            echo "No documentation site changes detected."
+            exit 0
+          fi
+          git commit -m "docs: publish static Markdown documentation site (${GITHUB_SHA::7})"
+          git push origin gh-pages

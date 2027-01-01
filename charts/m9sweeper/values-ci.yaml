@@ -1,0 +1,68 @@
+# Lightweight CI / GitHub Free-Tier Runner Helm values overlay
+# Tuned for 2-vCPU / 7 GiB RAM / 14 GiB disk runners (works on both private & public GitHub runners).
+global:
+  postgres:
+    config:
+      sharedBuffers: "32MB"
+      workMem: "2MB"
+      maintenanceWorkMem: "16MB"
+      maxConnections: 30
+    storage:
+      dataSizeLimit: "1Gi"
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+
+dash:
+  tokioWorkerThreads: 2
+  dbMaxConnections: 10
+  resources:
+    requests:
+      cpu: 25m
+      memory: 24Mi
+    limits:
+      cpu: 500m
+      memory: 192Mi
+  falco:
+    tokioWorkerThreads: 1
+    dbMaxConnections: 5
+    resources:
+      requests:
+        cpu: 15m
+        memory: 16Mi
+      limits:
+        cpu: 250m
+        memory: 96Mi
+
+trawler:
+  parallelScanners: 1
+  tokioWorkerThreads: 1
+  maxScanCacheMb: 256
+  skipJavaDb: true
+  goMemLimit: "1000MiB"
+  goMaxProcs: 1
+  cacheSizeLimit: "3Gi"
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 1280Mi
+
+trivyK8s:
+  skipJavaDb: true
+  goMemLimit: "1000MiB"
+  goMaxProcs: 1
+  cacheSizeLimit: "3Gi"
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 1280Mi

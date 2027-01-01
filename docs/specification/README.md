@@ -1,0 +1,15 @@
+# m9sweeper v2 — Rewrite Specification Index (`/rewrite`)
+
+This folder contains the complete, implementation-ready specification, build plan, and validation plan for rewriting **m9sweeper** in **Rust + Svelte 5 / Tailwind CSS v4 / DaisyUI v5** with minimal external dependencies, ultra-low CPU/RAM footprint, and full support for the latest 5 Kubernetes releases (**1.34, 1.35, 1.36, 1.37, 1.38**).
+
+## Specification Documents
+
+1. **[01-architecture-and-stack.md](./01-architecture-and-stack.md)** — System topology, pinned version matrix, strict minimal-dependency policy, CPU/RAM/container optimizations (eliminating RabbitMQ & Kubesec sidecar, Trivy DB caching, streaming exports, pre-compressed assets, cgroup-aware Tokio tuning), Kubernetes 1.34–1.38 remediation, security/crypto model, and `/rewrite` monorepo layout.
+2. **[02-database-schema.md](./02-database-schema.md)** — Complete executable PostgreSQL DDL (`0001_initial_schema.sql`) covering all 45 tables, indexes, encrypted-at-rest columns, transactional `scan_jobs` queue (`SKIP LOCKED`), PostgreSQL advisory lock registry, retention jobs, and v1→v2 migration notes.
+3. **[03-api-and-domain-logic.md](./03-api-and-domain-logic.md)** — Exhaustive REST API specification (all 130+ endpoints & RBAC matrix), pure-Rust Policy/Exception Compliance Engine, Kubernetes `AdmissionReview` `v1` Webhook (`containers` + `initContainers` + `ephemeralContainers`), `m9-trawler` zero-shell Trivy & pure-Rust SigV4 auth protocol, Native Rust Kubesec scoring rules, Falco IDS ingestion & throttling, OPA Gatekeeper `v1` in-memory Rego sync, 8 Reports, and all 24 Prometheus metrics.
+4. **[04-frontend-and-docs.md](./04-frontend-and-docs.md)** — Pure Svelte 5 (Runes) + Vite + Tailwind v4 + DaisyUI v5 SPA architecture (zero SvelteKit, zero runtime JS deps), reusable component library (`DataTable`, `SvgChart`, `JsonSchemaForm`, `YamlEditor`, `Modal`, `RoleGate`), layouts, all 45+ routes/pages/modals with `data-testid` contracts, and the automated pure-Svelte `/docs` + Playwright/AI visual walkthrough pipeline.
+5. **[05-build-plan.md](./05-build-plan.md)** — Step-by-step build order decomposed into 10 Phases (Phase 0–Phase 9) and 42 granular Work Packages with dependency graph, parallel tracks, and strict Exit Gates.
+6. **[06-test-and-validation-plan.md](./06-test-and-validation-plan.md)** — Bulletproof 6-layer test pyramid spanning **automated unit/schema tests, live multi-version K8s integration tests (`k8s_integration.rs`), and 38 Playwright E2E specs across Kubernetes 1.34–1.38** (Docker/Podman `k3d`/`kind` matrix harness) plus hard release acceptance gates.
+7. **[07-local-environment-and-testing.md](./07-local-environment-and-testing.md)** — Hardware & toolchain audit of this Windows 11 Pro workstation, one-time WSL2/Docker/Podman + CLI bootstrap script, and the 4 local testing loops (from 3-second zero-container tests to parallel 5-version K8s certification).
+
+See **[../AGENTS.md](../AGENTS.md)** for day-to-day engineering standards, banned dependencies, and Definition of Done.
