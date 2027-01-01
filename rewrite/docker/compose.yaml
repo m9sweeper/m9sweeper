@@ -1,0 +1,47 @@
+# Local dev & integration test backing services (Docker Engine CE or Podman Compose)
+services:
+  postgres:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_USER: m9sweeper
+      POSTGRES_PASSWORD: m9sweeper_dev_password
+      POSTGRES_DB: m9sweeper
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - max_connections=50
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U m9sweeper -d m9sweeper"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "1025:1025" # SMTP
+      - "8025:8025" # Web UI & REST API for integration tests
+
+  openldap:
+    image: osixia/openldap:1.5.0
+    environment:
+      LDAP_ORGANISATION: "Example Inc."
+      LDAP_DOMAIN: "example.org"
+      LDAP_ADMIN_PASSWORD: "admin"
+      LDAP_TLS: "false"
+    ports:
+      - "389:389"
+    volumes:
+      - ./ldap/seed.ldif:/container/service/slapd/assets/config/bootstrap/ldif/custom/50-seed.ldif:ro
+    command: ["--copy-service"]
+
+  registry:
+    image: registry:2
+    ports:
+      - "5000:5000"

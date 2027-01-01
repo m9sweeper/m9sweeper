@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd /mnt/c/Users/jacob/projects/m9sweeper/rewrite
+systemctl start docker || true
+docker compose -f docker/compose.yaml up -d
+
+export DATABASE_URL="postgres://m9sweeper:m9sweeper_dev_password@127.0.0.1:5432/m9sweeper"
+export SMTP_HOST="127.0.0.1"
+export SMTP_PORT="1025"
+export SERVER_BASE_URL="http://127.0.0.1:3000"
+export CARGO_TARGET_DIR="/home/jacob/.m9-target"
+
+echo "=== 1. Building m9-dash + running live Postgres 19 integration test ==="
+su - jacob -c "source \$HOME/.cargo/env && cd /mnt/c/Users/jacob/projects/m9sweeper/rewrite && CARGO_TARGET_DIR=/home/jacob/.m9-target DATABASE_URL=$DATABASE_URL cargo build -p m9-dash && CARGO_TARGET_DIR=/home/jacob/.m9-target DATABASE_URL=$DATABASE_URL cargo test -p m9-dash --test postgres_integration -- --ignored"
+
+BIN="/home/jacob/.m9-target/debug/m9-dash"
+
+echo "=== 2. Running 46-table database:migrate + demo:seed against live PostgreSQL 19 ==="
+"$BIN" cli database:wait
+"$BIN" cli database:migrate
+"$BIN" cli demo:seed
+
+echo "=== 3. Starting live m9-dash server ==="
+"$BIN" serve > /tmp/m9-dash.log 2>&1 &
+DASH_PID=$!
+trap 'kill "$DASH_PID" 2>/dev/null || true' EXIT
+
+for i in $(seq 1 30); do
+  if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+    echo "=== m9-dash HEALTHY ==="
+    curl -fsS http://127.0.0.1:3000/api/health
+    echo ""
+    break
+  fi
+  sleep 1
+done
+
+echo "=== 4. Running full Playwright E2E suite in Chromium ==="
+cd /mnt/c/Users/jacob/projects/m9sweeper/rewrite/tests/e2e
+M9_BASE_URL=http://127.0.0.1:3000 npx playwright test --reporter=list

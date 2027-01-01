@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "m9sweeper v2 Helm Values Schema",
+  "type": "object",
+  "required": ["global", "dash", "trawler"],
+  "properties": {
+    "global": {
+      "type": "object",
+      "required": ["baseUrl", "encryptionKey", "postgres"],
+      "properties": {
+        "baseUrl": { "type": "string", "minLength": 1 },
+        "encryptionKey": { "type": "string", "minLength": 16 },
+        "apiKey": { "type": "string" },
+        "postgres": {
+          "type": "object",
+          "required": ["host", "port", "database", "username", "password"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "host": { "type": "string" },
+            "port": { "type": "string" },
+            "database": { "type": "string" },
+            "username": { "type": "string" },
+            "password": { "type": "string" }
+          }
+        }
+      }
+    },
+    "dash": {
+      "type": "object",
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 1 },
+        "tokioWorkerThreads": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "cronEnabled": { "type": "boolean" },
+        "admissionDefaultAction": { "type": "string", "enum": ["allow", "deny"] }
+      }
+    },
+    "trawler": {
+      "type": "object",
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 0 },
+        "parallelScanners": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "trivyDbTtlHours": { "type": "integer", "minimum": 1, "maximum": 168 }
+      }
+    },
+    "trivyK8s": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "schedule": { "type": "string" },
+        "clusterId": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

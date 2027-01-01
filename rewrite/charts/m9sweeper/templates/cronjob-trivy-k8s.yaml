@@ -1,0 +1,42 @@
+{{- if .Values.trivyK8s.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ .Release.Name }}-trivy-k8s
+  namespace: {{ .Release.Namespace }}
+spec:
+  schedule: {{ .Values.trivyK8s.schedule | quote }}
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: {{ .Release.Name }}-dash
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1050
+            runAsGroup: 1050
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: trivy-k8s
+              image: "{{ .Values.trawler.image.registry }}/{{ .Values.trawler.image.repository }}:{{ .Values.trawler.image.tag }}"
+              args: ["k8s-scan"]
+              env:
+                - name: M9SWEEPER_URL
+                  value: {{ .Values.global.baseUrl | quote }}
+                - name: CLUSTER_ID
+                  value: {{ .Values.trivyK8s.clusterId | quote }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: trivy-cache
+                  mountPath: /var/cache/trivy
+          volumes:
+            - name: trivy-cache
+              emptyDir: {}
+{{- end }}

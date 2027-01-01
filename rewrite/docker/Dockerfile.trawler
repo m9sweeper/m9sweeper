@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1.7
+# Stage 1: Build static Rust musl m9-trawler binary
+FROM rust:1.100-alpine AS rust-builder
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY Cargo.toml Cargo.lock* rust-toolchain.toml ./
+COPY crates ./crates
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release -p m9-trawler && \
+    cp target/release/m9-trawler /usr/local/bin/m9-trawler
+
+# Stage 2: Fetch pinned Trivy binary (verify checksum in CI before release)
+FROM aquasec/trivy:0.77.0 AS trivy-bin
+
+# Stage 3: Minimal non-root runtime (no shell, UID 1050)
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=trivy-bin /usr/local/bin/trivy /usr/local/bin/trivy
+COPY --from=rust-builder /usr/local/bin/m9-trawler /usr/local/bin/m9-trawler
+ENV TRIVY_CACHE_DIR=/var/cache/trivy
+USER 1050:1050
+ENTRYPOINT ["/usr/local/bin/m9-trawler"]
+CMD ["listen"]

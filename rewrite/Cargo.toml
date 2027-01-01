@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/m9-shared",
+    "crates/m9-dash",
+    "crates/m9-trawler",
+]
+
+[workspace.package]
+version = "2.0.0-alpha.1"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.100.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[workspace.dependencies]
+m9-shared = { path = "crates/m9-shared" }
+
+# Audited minimal core (pure Rust, zero OpenSSL)
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "process", "signal", "time", "fs"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "multipart", "query", "tokio", "form"] }
+tower = { version = "0.5", default-features = false, features = ["util", "limit"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "uuid", "json"] }
+ldap3 = { version = "0.11", default-features = false, features = ["tls-rustls"] }
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "builder", "smtp-transport"] }
+
+# Serialization & time
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+# Audited pure-Rust crypto
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+subtle = "2"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Testing
+proptest = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+opt-level = "s"

@@ -1,0 +1,57 @@
+{{- if .Values.dash.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: m9sweeper-dash
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: m9sweeper-dash
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  {{- if .Values.dash.ingress.className }}
+  ingressClassName: {{ .Values.dash.ingress.className }}
+  {{- end }}
+  {{- if .Values.dash.ingress.tls }}
+  tls:
+    {{- toYaml .Values.dash.ingress.tls | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.dash.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType | default "Prefix" }}
+            backend:
+              service:
+                name: m9sweeper-dash
+                port:
+                  name: http
+          {{- end }}
+    {{- end }}
+{{- end }}
+{{- if .Values.dash.gatewayApi.enabled }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: m9sweeper-dash
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: m9sweeper-dash
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  parentRefs:
+    {{- toYaml .Values.dash.gatewayApi.parentRefs | nindent 4 }}
+  hostnames:
+    {{- toYaml .Values.dash.gatewayApi.hostnames | nindent 4 }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: m9sweeper-dash
+          port: 3000
+{{- end }}

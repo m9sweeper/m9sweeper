@@ -1,0 +1,65 @@
+import { test, expect } from '@playwright/test';
+
+const ADMIN_EMAIL = process.env.M9_ADMIN_EMAIL ?? 'super.admin@m9sweeper.io';
+const ADMIN_PASS = process.env.M9_ADMIN_PASS ?? 'ChangeMeImmediately!2026';
+
+test.describe('Cluster Workspace Full Parity (10 Tabs + 8 Reports)', () => {
+	test.beforeEach(async ({ page }) => {
+		await page.goto('/public/login');
+		await page.getByTestId('login-email').fill(ADMIN_EMAIL);
+		await page.getByTestId('login-password').fill(ADMIN_PASS);
+		await page.getByTestId('login-submit').click();
+		await page.waitForURL('**/private/dashboard');
+	});
+
+	test('navigates all 10 cluster tabs without errors', async ({ page }) => {
+		const tabs = [
+			'summary',
+			'info',
+			'images',
+			'kubernetes-namespaces',
+			'gatekeeper',
+			'kubesec',
+			'falco',
+			'kubebench',
+			'kubehunter',
+			'reports'
+		];
+		await page.goto('/private/clusters/1/summary');
+		await expect(page.getByTestId('cluster-title')).toBeVisible();
+
+		for (const tab of tabs) {
+			await page.getByTestId(`cluster-tab-${tab}`).click();
+			await expect(page).toHaveURL(new RegExp(`/private/clusters/1/${tab}`));
+		}
+	});
+
+	test('scores a Kubernetes manifest natively with Rust Kubesec', async ({ page }) => {
+		await page.goto('/private/clusters/1/kubesec');
+		await page.getByTestId('kubesec-run-btn').click();
+		await expect(page.getByText(/Score:/)).toBeVisible();
+	});
+
+	test('lists all 5 embedded Rego v1 Gatekeeper blueprints', async ({ page }) => {
+		await page.goto('/private/clusters/1/gatekeeper');
+		await expect(page.getByText('Embedded Rego v1 Blueprints (5)')).toBeVisible();
+		await expect(page.getByText('k8srequiredlabels', { exact: true })).toBeVisible();
+		await expect(page.getByText('k8spspprivilegedcontainer', { exact: true })).toBeVisible();
+	});
+
+	test('queues an image for Trivy scan and verifies Reports + Printable Security Audit Report', async ({ page }) => {
+		await page.goto('/private/clusters/1/images');
+		await page.getByPlaceholder(/Add image/).fill('docker.io/library/alpine:3.21');
+		await page.getByRole('button', { name: '+ Queue Scan' }).click();
+		await expect(page.getByText('Image queued for Trivy scan')).toBeVisible();
+
+		await page.goto('/private/clusters/1/reports');
+		await page.getByRole('button', { name: 'Worst Images' }).click();
+		await page.getByRole('button', { name: 'Security Audit Report' }).click();
+		await expect(page.getByRole('link', { name: 'Open Printable Report' })).toBeVisible();
+
+		const htmlResp = await page.request.get('/api/reports/security-audit-report?clusterId=1');
+		expect(htmlResp.ok()).toBeTruthy();
+		expect(await htmlResp.text()).toContain('m9sweeper Security Audit Report');
+	});
+});

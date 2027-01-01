@@ -1,0 +1,117 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-dash
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: m9-dash
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.dash.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: m9-dash
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: m9-dash
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}-dash
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1050
+        runAsGroup: 1050
+        fsGroup: 1050
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: bootstrap
+          image: "{{ .Values.dash.image.registry }}/{{ .Values.dash.image.repository }}:{{ .Values.dash.image.tag }}"
+          imagePullPolicy: {{ .Values.dash.image.pullPolicy }}
+          args: ["cli", "bootstrap"]
+          env:
+            - name: DATABASE_CONNECTION_HOST
+              value: {{ .Values.global.postgres.host | quote }}
+            - name: DATABASE_CONNECTION_PORT
+              value: {{ .Values.global.postgres.port | quote }}
+            - name: DATABASE_CONNECTION_DATABASE
+              value: {{ .Values.global.postgres.database | quote }}
+            - name: DATABASE_CONNECTION_USERNAME
+              value: {{ .Values.global.postgres.username | quote }}
+            - name: DATABASE_CONNECTION_PASSWORD
+              value: {{ .Values.global.postgres.password | quote }}
+            - name: M9_ENCRYPTION_KEY
+              value: {{ .Values.global.encryptionKey | quote }}
+            - name: INIT_SUPER_ADMIN_EMAIL
+              value: {{ .Values.dash.init.superAdminEmail | quote }}
+            - name: INIT_SUPER_ADMIN_PASSWORD
+              value: {{ .Values.dash.init.superAdminPassword | quote }}
+            - name: INIT_CLUSTER_GROUP_NAME
+              value: {{ .Values.dash.init.clusterGroupName | quote }}
+            - name: INIT_CLUSTER_NAME
+              value: {{ .Values.dash.init.clusterName | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      containers:
+        - name: dash
+          image: "{{ .Values.dash.image.registry }}/{{ .Values.dash.image.repository }}:{{ .Values.dash.image.tag }}"
+          imagePullPolicy: {{ .Values.dash.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: SERVER_PORT
+              value: "3000"
+            - name: SERVER_BASE_URL
+              value: {{ .Values.global.baseUrl | quote }}
+            - name: DATABASE_CONNECTION_HOST
+              value: {{ .Values.global.postgres.host | quote }}
+            - name: DATABASE_CONNECTION_PORT
+              value: {{ .Values.global.postgres.port | quote }}
+            - name: DATABASE_CONNECTION_DATABASE
+              value: {{ .Values.global.postgres.database | quote }}
+            - name: DATABASE_CONNECTION_USERNAME
+              value: {{ .Values.global.postgres.username | quote }}
+            - name: DATABASE_CONNECTION_PASSWORD
+              value: {{ .Values.global.postgres.password | quote }}
+            - name: M9_ENCRYPTION_KEY
+              value: {{ .Values.global.encryptionKey | quote }}
+            - name: TOKIO_WORKER_THREADS
+              value: {{ .Values.dash.tokioWorkerThreads | quote }}
+            - name: M9_CRON_ENABLED
+              value: {{ .Values.dash.cronEnabled | quote }}
+            - name: ADMISSION_CONTROLLER_DEFAULT_ACTION
+              value: {{ .Values.dash.admissionDefaultAction | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.dash.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

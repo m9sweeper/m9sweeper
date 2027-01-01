@@ -1,0 +1,335 @@
+mod api;
+mod auth;
+mod cli;
+mod config;
+mod cron;
+mod crypto;
+mod error;
+mod k8s;
+mod mailer;
+mod metrics;
+mod state;
+mod static_assets;
+
+use std::net::SocketAddr;
+
+use tokio::net::TcpListener;
+use tracing_subscriber::{EnvFilter, fmt};
+
+use crate::{config::AppConfig, state::AppState};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    fmt().with_env_filter(filter).json().init();
+
+    let config = AppConfig::from_env();
+    let mut args = std::env::args().skip(1);
+
+    match args.next().as_deref() {
+        Some("--help" | "-h" | "help") => {
+            println!("Usage: m9-dash [serve | cli <subcommand>]");
+            println!(
+                "CLI subcommands: info, database:wait, database:migrate, users:init, cluster:seed, registries:init, cluster:sync, populate:kubernetes-history, sync:exception-status, retention:prune"
+            );
+            return Ok(());
+        }
+        Some("cli") => match args.next().as_deref() {
+            Some("info") => {
+                println!("{} {}", m9_shared::APP_NAME, m9_shared::APP_VERSION);
+                return Ok(());
+            }
+            Some("database:wait") => {
+                let _ = cli::wait_for_database(&config.database_url).await?;
+                return Ok(());
+            }
+            Some("database:migrate") => {
+                let pool = cli::wait_for_database(&config.database_url).await?;
+                cli::run_migrations(&pool).await?;
+                return Ok(());
+            }
+            Some("users:init") => {
+                let pool = cli::wait_for_database(&config.database_url).await?;
+                cli::init_users_and_keys(&pool).await?;
+                return Ok(());
+            }
+            Some("cluster:seed") => {
+                let pool = cli::wait_for_database(&config.database_url).await?;
+                cli::seed_default_cluster(&pool).await?;
+                return Ok(());
+            }
+            Some("registries:init") => {
+                let pool = cli::wait_for_database(&config.database_url).await?;
+                cli::seed_default_registries(&pool).await?;
+                return Ok(());
+            }
+            Some("cluster:sync") => {
+                let pool = cli::wait_for_database(&config.database_url).await?;
+                let st = AppState::new(pool, config)?;
+                cli::sync_all_clusters(&st).await?;
+                return Ok(());
+            }
+            Some("populate:kubernetes-history") => {
+                let pool = cli::wait_for_database(&config.database_url).await?;
+                cli::populate_kubernetes_history(&pool).await?;
+                return Ok(());
+            }
+            Some("sync:exception-status") => {
+                let pool = cli::wait_for_database(&config.database_url).await?;
+                cli::sync_exception_status(&pool).await?;
+                return Ok(());
+            }
+            Some("retention:prune") => {
+                let pool = cli::wait_for_database(&config.database_url).await?;
+                cli::prune_retention(&pool).await?;
+                return Ok(());
+            }
+            Some("demo:seed") => {
+                let pool = cli::wait_for_database(&config.database_url).await?;
+                cli::seed_demo_data(&pool).await?;
+                return Ok(());
+            }
+            Some("bootstrap") => {
+                let pool = cli::wait_for_database(&config.database_url).await?;
+                cli::run_migrations(&pool).await?;
+                cli::init_users_and_keys(&pool).await?;
+                cli::seed_default_cluster(&pool).await?;
+                cli::seed_default_registries(&pool).await?;
+                return Ok(());
+            }
+            other => return Err(format!("unknown cli subcommand: {other:?}").into()),
+        },
+        Some("serve") | None => {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(config.db_max_connections)
+                .connect_lazy(&config.database_url)?;
+
+            let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
+            let cron_enabled = config.cron_enabled;
+            let mode = config.server_mode;
+            let state = AppState::new(pool, config)?;
+
+            if cron_enabled && mode == config::ServerMode::Full {
+                cron::spawn_scheduler(state.clone());
+            }
+
+            tracing::info!(%addr, ?mode, version = m9_shared::APP_VERSION, "starting m9-dash");
+            let listener = TcpListener::bind(addr).await?;
+            axum::serve(listener, api::build_app_router(state)).await?;
+        }
+        Some(other) => return Err(format!("unknown command: {other}").into()),
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    fn test_state() -> AppState {
+        let cfg = AppConfig::from_env();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://m9sweeper:pass@127.0.0.1:5432/m9sweeper")
+            .unwrap();
+        AppState::new(pool, cfg).unwrap()
+    }
+
+    #[tokio::test]
+    async fn info_and_openapi_and_embedded_frontend_work() {
+        let app = api::build_app_router(test_state());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let doc_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(doc_resp.status(), StatusCode::OK);
+
+        let spa_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(spa_resp.status(), StatusCode::OK);
+
+        let docs_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/docs/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(docs_resp.status(), StatusCode::OK);
+
+        let logo_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings/site/logo")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logo_resp.status(), StatusCode::OK);
+        assert_eq!(
+            static_assets::list_embedded_blueprints().len(),
+            5,
+            "expected all 5 embedded Rego v1 Gatekeeper blueprints"
+        );
+    }
+
+    #[test]
+    fn admission_review_v1_reply_echoes_uid_and_sets_403_on_deny() {
+        let allow = api::cluster_routes::admission_reply("uid-123", true, "ok");
+        assert_eq!(allow["apiVersion"], "admission.k8s.io/v1");
+        assert_eq!(allow["response"]["uid"], "uid-123");
+        assert_eq!(allow["response"]["allowed"], true);
+
+        let deny = api::cluster_routes::admission_reply("uid-456", false, "blocked");
+        assert_eq!(deny["response"]["uid"], "uid-456");
+        assert_eq!(deny["response"]["allowed"], false);
+        assert_eq!(deny["response"]["status"]["code"], 403);
+        assert_eq!(deny["response"]["status"]["message"], "blocked");
+    }
+
+    #[tokio::test]
+    async fn protected_endpoints_reject_unauthenticated_with_401() {
+        let app = api::build_app_router(test_state());
+        for (method, path) in [
+            ("GET", "/api/users"),
+            ("GET", "/api/api-key"),
+            ("GET", "/api/audit-logs"),
+            ("GET", "/api/cluster-groups"),
+            ("GET", "/api/clusters"),
+            ("GET", "/api/policies"),
+            ("GET", "/api/exceptions"),
+            ("GET", "/api/tags"),
+            ("GET", "/api/docker-registries"),
+            ("GET", "/api/falco"),
+            ("GET", "/api/falco/rules"),
+            ("POST", "/api/kubesec"),
+            ("POST", "/api/trawler/jobs/claim"),
+            ("GET", "/api/kube-bench/config/get-options"),
+            ("GET", "/api/cluster-pentest/config/manifest"),
+            ("GET", "/api/reports/vulnerability-export"),
+            ("GET", "/api/reports/worst-images"),
+            ("GET", "/api/reports/security-audit-report"),
+            (
+                "POST",
+                "/api/clusters/1/gatekeeper/constraint-templates/k8srequiredlabels/constraints",
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for {method} {path}"
+            );
+        }
+
+        let unknown_api = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_api.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn falco_only_bulkhead_mode_exposes_falco_and_hides_control_plane() {
+        let mut cfg = AppConfig::from_env();
+        cfg.server_mode = config::ServerMode::FalcoOnly;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://m9sweeper:pass@127.0.0.1:5432/m9sweeper")
+            .unwrap();
+        let app = api::build_app_router(AppState::new(pool, cfg).unwrap());
+
+        let falco_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/falco")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(falco_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let clusters_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/clusters")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clusters_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn spa_routes_all_return_200_index_html() {
+        let app = api::build_app_router(test_state());
+        for route in [
+            "/public/login",
+            "/public/reset-password",
+            "/private/dashboard",
+            "/private/policies",
+            "/private/exceptions",
+            "/private/single-sign-on",
+            "/private/audit-logs",
+            "/private/clusters/1/summary",
+            "/private/clusters/1/kubesec",
+            "/private/clusters/1/reports",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(route).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "SPA route failed: {route}");
+        }
+    }
+}

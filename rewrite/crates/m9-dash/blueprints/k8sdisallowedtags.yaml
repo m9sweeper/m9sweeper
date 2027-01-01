@@ -1,0 +1,31 @@
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8sdisallowedtags
+  annotations:
+    description: Disallows mutable container image tags such as :latest.
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sDisallowedTags
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            tags:
+              type: array
+              items:
+                type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8sdisallowedtags
+        import rego.v1
+
+        violation contains {"msg": msg} if {
+          some container in input.review.object.spec.containers
+          some tag in input.parameters.tags
+          endswith(container.image, sprintf(":%v", [tag]))
+          msg := sprintf("container <%v> uses disallowed tag <%v>", [container.name, tag])
+        }

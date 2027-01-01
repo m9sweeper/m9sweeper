@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: m9sweeper-trawler
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: m9sweeper-trawler
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.trawler.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: m9sweeper-trawler
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: m9sweeper-trawler
+    spec:
+      serviceAccountName: m9sweeper-trawler
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1050
+        runAsGroup: 1050
+        fsGroup: 1050
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: trawler
+          image: "{{ .Values.trawler.image.registry }}/{{ .Values.trawler.image.repository }}:{{ .Values.trawler.image.tag }}"
+          imagePullPolicy: {{ .Values.trawler.image.pullPolicy }}
+          args: ["listen"]
+          env:
+            - name: M9_DASH_URL
+              value: {{ .Values.global.baseUrl | quote }}
+            - name: M9_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: m9sweeper-secrets
+                  key: api-key
+                  optional: true
+            - name: M9_TRIVY_CACHE_DIR
+              value: "/tmp/trivy-cache"
+            - name: M9_TRIVY_DB_TTL_HOURS
+              value: {{ .Values.trawler.trivyDbTtlHours | quote }}
+            - name: M9_PARALLEL_SCANNERS
+              value: {{ .Values.trawler.parallelScanners | quote }}
+            {{- if .Values.trawler.trivyServerUrl }}
+            - name: M9_TRIVY_SERVER_URL
+              value: {{ .Values.trawler.trivyServerUrl | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.trawler.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: trivy-cache
+              mountPath: /tmp/trivy-cache
+      volumes:
+        - name: trivy-cache
+          emptyDir: {}

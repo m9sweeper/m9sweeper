@@ -1,0 +1,16 @@
+apiVersion: v2
+name: m9sweeper
+version: 2.0.0-alpha.1
+appVersion: "2.0.0-alpha.1"
+kubeVersion: ">=1.34.0-0"
+description: "m9sweeper v2: ultra-lean Rust + Svelte 5 Kubernetes Security Platform (K8s 1.34-1.38)"
+type: application
+keywords:
+  - m9sweeper
+  - kubernetes-security
+  - trivy
+  - gatekeeper
+  - falco
+  - kubesec
+  - kube-bench
+home: "https://m9sweeper.io"

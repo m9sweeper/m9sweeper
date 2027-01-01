@@ -1,0 +1,79 @@
+global:
+  baseUrl: "http://m9sweeper-dash.m9sweeper-system.svc:3000"
+  encryptionKey: "replace-with-32-byte-random-secret"
+  apiKey: ""
+  postgres:
+    enabled: true
+    host: "m9sweeper-postgres"
+    port: "5432"
+    database: "m9sweeper"
+    username: "m9sweeper"
+    password: "m9sweeper_change_me"
+
+dash:
+  replicas: 1
+  image:
+    registry: ghcr.io
+    repository: m9sweeper/dash
+    tag: "2.0.0-alpha.1"
+    pullPolicy: IfNotPresent
+  tokioWorkerThreads: 2
+  cronEnabled: true
+  admissionDefaultAction: "deny"
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+    limits:
+      cpu: 500m
+      memory: 192Mi
+  init:
+    clusterGroupName: "default-cluster-group"
+    clusterName: "default-cluster"
+    superAdminEmail: "super.admin@m9sweeper.io"
+    superAdminPassword: "ChangeMeImmediately!2026"
+  ingress:
+    enabled: false
+    className: "nginx"
+    hosts: []
+    tls: []
+  gatewayApi:
+    enabled: false
+    parentRefs: []
+    hostnames: []
+  istio:
+    enabled: false
+    mtlsMode: "PERMISSIVE"
+  validatingWebhook:
+    enabled: false
+    failurePolicy: "Ignore"
+    certManager:
+      enabled: false
+      issuerName: "selfsigned-issuer"
+      issuerKind: "ClusterIssuer"
+  falco:
+    bulkhead: false
+    replicas: 1
+
+trawler:
+  replicas: 1
+  parallelScanners: 2
+  trivyDbTtlHours: 6
+  trivyServerUrl: ""
+  image:
+    registry: ghcr.io
+    repository: m9sweeper/trawler
+    tag: "2.0.0-alpha.1"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+trivyK8s:
+  enabled: true
+  schedule: "0 2 * * *"
+  clusterId: 1

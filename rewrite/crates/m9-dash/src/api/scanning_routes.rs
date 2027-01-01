@@ -1,0 +1,1086 @@
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{StatusCode, header},
+    response::IntoResponse,
+    routing::{delete, get, post},
+};
+use m9_shared::auth::Authority;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::{
+    auth::{AuthUser, record_audit},
+    error::{AppError, AppResult},
+    state::AppState,
+};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaimJobReq {
+    worker_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompleteJobReq {
+    worker_id: String,
+    image_digest: Option<String>,
+    critical_issues: i32,
+    major_issues: i32,
+    medium_issues: i32,
+    low_issues: i32,
+    negligible_issues: i32,
+    #[serde(default)]
+    summary: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FailJobReq {
+    worker_id: String,
+    error: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageCreateReq {
+    url: String,
+    name: String,
+    tag: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PolicyCreateReq {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    enforcement: bool,
+    #[serde(default = "default_grace")]
+    new_scan_grace_period: i32,
+    #[serde(default = "default_rescan")]
+    rescan_grace_period: i32,
+    #[serde(default)]
+    temp_exception_enabled: bool,
+    #[serde(default = "default_temp_days")]
+    temp_exception_days: i32,
+    #[serde(default)]
+    scanners: Vec<ScannerInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScannerInput {
+    name: String,
+    #[serde(default = "default_trivy")]
+    scanner_type: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_true")]
+    required: bool,
+    #[serde(default)]
+    vulnerability_settings: Value,
+}
+
+fn default_trivy() -> String {
+    "TRIVY".into()
+}
+const fn default_true() -> bool {
+    true
+}
+const fn default_grace() -> i32 {
+    0
+}
+const fn default_rescan() -> i32 {
+    7
+}
+const fn default_temp_days() -> i32 {
+    14
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExceptionCreateReq {
+    title: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default = "default_policy_type")]
+    exception_type: String,
+    #[serde(default = "default_active")]
+    status: String,
+    #[serde(default)]
+    issue_identifier: String,
+    #[serde(default)]
+    image_match: String,
+    alt_severity: Option<String>,
+    start_date: chrono::NaiveDate,
+    end_date: Option<chrono::NaiveDate>,
+}
+
+fn default_policy_type() -> String {
+    "policy".into()
+}
+fn default_active() -> String {
+    "active".into()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommentReq {
+    exception_id: i64,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TagCreateReq {
+    name: String,
+    cluster_id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegistryCreateReq {
+    name: String,
+    hostname: String,
+    #[serde(default)]
+    login_required: bool,
+    username: Option<String>,
+    password: Option<String>,
+    #[serde(default = "default_none")]
+    auth_type: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+}
+
+fn default_none() -> String {
+    "NONE".into()
+}
+
+/// Atomic PostgreSQL `FOR UPDATE SKIP LOCKED` job claim for `m9-trawler`.
+async fn claim_scan_job(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<ClaimJobReq>,
+) -> AppResult<impl IntoResponse> {
+    user.require_any(&[Authority::Trawler, Authority::SuperAdmin])?;
+    let row = sqlx::query(
+        "WITH next_job AS (
+            SELECT id FROM scan_jobs
+            WHERE (status = 'pending' AND available_at <= NOW())
+               OR (status = 'running' AND locked_until < NOW())
+            ORDER BY priority DESC, created_at ASC
+            FOR UPDATE SKIP LOCKED
+            LIMIT 1
+        )
+        UPDATE scan_jobs j
+        SET status = 'running',
+            attempts = j.attempts + 1,
+            locked_by = $1,
+            locked_until = NOW() + INTERVAL '5 minutes',
+            updated_at = NOW()
+        FROM next_job
+        WHERE j.id = next_job.id
+        RETURNING j.id, j.cluster_id, j.image_id, j.payload",
+    )
+    .bind(&body.worker_id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some(r) = row else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let job = json!({
+        "id": r.try_get::<Uuid, _>("id")?,
+        "clusterId": r.try_get::<i64, _>("cluster_id")?,
+        "imageId": r.try_get::<i64, _>("image_id")?,
+        "payload": r.try_get::<Value, _>("payload")?,
+    });
+    Ok((StatusCode::OK, Json(json!({ "job": job }))).into_response())
+}
+
+async fn heartbeat_scan_job(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(job_id): Path<Uuid>,
+    Json(body): Json<ClaimJobReq>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::Trawler, Authority::SuperAdmin])?;
+    let res = sqlx::query(
+        "UPDATE scan_jobs SET locked_until = NOW() + INTERVAL '5 minutes', updated_at = NOW()
+         WHERE id = $1 AND locked_by = $2 AND status = 'running'",
+    )
+    .bind(job_id)
+    .bind(&body.worker_id)
+    .execute(&state.db)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::Conflict("job lease lost".into()));
+    }
+    Ok(Json(json!({ "extended": true })))
+}
+
+async fn complete_scan_job(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(job_id): Path<Uuid>,
+    Json(body): Json<CompleteJobReq>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::Trawler, Authority::SuperAdmin])?;
+    let mut tx = state.db.begin().await?;
+    let row = sqlx::query(
+        "UPDATE scan_jobs SET status = 'completed', updated_at = NOW()
+         WHERE id = $1 AND locked_by = $2 AND status = 'running'
+         RETURNING image_id",
+    )
+    .bind(job_id)
+    .bind(&body.worker_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::Conflict("job lease lost or already completed".into()))?;
+
+    let image_id: i64 = row.try_get("image_id")?;
+    sqlx::query(
+        "UPDATE images
+         SET docker_image_id = COALESCE($1, docker_image_id),
+             critical_issues = $2, major_issues = $3, medium_issues = $4,
+             low_issues = $5, negligible_issues = $6,
+             summary = $7, last_scanned = NOW(), scan_queued = FALSE, updated_at = NOW()
+         WHERE id = $8",
+    )
+    .bind(&body.image_digest)
+    .bind(body.critical_issues)
+    .bind(body.major_issues)
+    .bind(body.medium_issues)
+    .bind(body.low_issues)
+    .bind(body.negligible_issues)
+    .bind(&body.summary)
+    .bind(image_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "completed": true, "imageId": image_id })))
+}
+
+async fn fail_scan_job(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(job_id): Path<Uuid>,
+    Json(body): Json<FailJobReq>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::Trawler, Authority::SuperAdmin])?;
+    sqlx::query(
+        "UPDATE scan_jobs
+         SET status = CASE WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'pending' END,
+             available_at = NOW() + INTERVAL '2 minutes',
+             last_error = $1,
+             updated_at = NOW()
+         WHERE id = $2 AND locked_by = $3",
+    )
+    .bind(&body.error)
+    .bind(job_id)
+    .bind(&body.worker_id)
+    .execute(&state.db)
+    .await?;
+    Ok(Json(json!({ "recorded": true })))
+}
+
+async fn list_cluster_images(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Path(cluster_id): Path<i64>,
+) -> AppResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT id, url, name, tag, docker_image_id, running_in_cluster, scan_queued,
+                critical_issues, major_issues, medium_issues, low_issues, negligible_issues, last_scanned
+         FROM images WHERE cluster_id = $1 AND deleted_at IS NULL ORDER BY id DESC LIMIT 200",
+    )
+    .bind(cluster_id)
+    .fetch_all(&state.db)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<i64, _>("id")?,
+            "url": r.try_get::<String, _>("url")?,
+            "name": r.try_get::<String, _>("name")?,
+            "tag": r.try_get::<String, _>("tag")?,
+            "dockerImageId": r.try_get::<String, _>("docker_image_id")?,
+            "runningInCluster": r.try_get::<bool, _>("running_in_cluster")?,
+            "scanQueued": r.try_get::<bool, _>("scan_queued")?,
+            "criticalIssues": r.try_get::<i32, _>("critical_issues")?,
+            "majorIssues": r.try_get::<i32, _>("major_issues")?,
+            "mediumIssues": r.try_get::<i32, _>("medium_issues")?,
+            "lowIssues": r.try_get::<i32, _>("low_issues")?,
+            "negligibleIssues": r.try_get::<i32, _>("negligible_issues")?,
+            "lastScanned": r.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_scanned")?,
+        }));
+    }
+    Ok(Json(out))
+}
+
+async fn add_cluster_image(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(cluster_id): Path<i64>,
+    Json(body): Json<ImageCreateReq>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO images (cluster_id, url, name, tag, scan_queued)
+         VALUES ($1, $2, $3, $4, TRUE)
+         ON CONFLICT (cluster_id, LOWER(url), name, tag) WHERE deleted_at IS NULL
+         DO UPDATE SET scan_queued = TRUE RETURNING id",
+    )
+    .bind(cluster_id)
+    .bind(body.url.trim())
+    .bind(body.name.trim())
+    .bind(body.tag.trim())
+    .fetch_one(&state.db)
+    .await?;
+
+    let _ = sqlx::query(
+        "INSERT INTO scan_jobs (cluster_id, image_id, payload, priority) VALUES ($1, $2, $3, 5) ON CONFLICT DO NOTHING",
+    )
+    .bind(cluster_id)
+    .bind(id)
+    .bind(json!({ "imageRef": format!("{}/{}:{}", body.url.trim(), body.name.trim(), body.tag.trim()) }))
+    .execute(&state.db)
+    .await;
+
+    Ok(Json(json!({ "id": id, "scanQueued": true })))
+}
+
+async fn delete_cluster_image(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((cluster_id, image_id)): Path<(i64, i64)>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    sqlx::query("UPDATE images SET deleted_at = NOW() WHERE id = $1 AND cluster_id = $2")
+        .bind(image_id)
+        .bind(cluster_id)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn trigger_image_rescan(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((cluster_id, image_id)): Path<(i64, i64)>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    let row = sqlx::query("SELECT url, name, tag FROM images WHERE id = $1 AND cluster_id = $2 AND deleted_at IS NULL")
+        .bind(image_id)
+        .bind(cluster_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("image not found".into()))?;
+    let full_ref = format!(
+        "{}/{}:{}",
+        row.try_get::<String, _>("url")?,
+        row.try_get::<String, _>("name")?,
+        row.try_get::<String, _>("tag")?
+    );
+    sqlx::query("UPDATE images SET scan_queued = TRUE WHERE id = $1")
+        .bind(image_id)
+        .execute(&state.db)
+        .await?;
+    let _ = sqlx::query(
+        "INSERT INTO scan_jobs (cluster_id, image_id, payload, priority) VALUES ($1, $2, $3, 8) ON CONFLICT DO NOTHING",
+    )
+    .bind(cluster_id)
+    .bind(image_id)
+    .bind(json!({ "imageRef": full_ref }))
+    .execute(&state.db)
+    .await;
+    Ok(Json(json!({ "queued": true, "imageId": image_id })))
+}
+
+async fn get_image_scan_detail(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Path((cluster_id, image_id)): Path<(i64, i64)>,
+) -> AppResult<Json<Value>> {
+    let r = sqlx::query(
+        "SELECT id, url, name, tag, docker_image_id, running_in_cluster, scan_queued,
+                critical_issues, major_issues, medium_issues, low_issues, negligible_issues, summary, last_scanned
+         FROM images WHERE id = $1 AND cluster_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(image_id)
+    .bind(cluster_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("image not found".into()))?;
+
+    let scans = sqlx::query(
+        "SELECT id, scanner_id, scanner_name, policy_id, policy_status, critical_issues, major_issues, medium_issues, low_issues, negligible_issues, finished_at
+         FROM image_scan_results WHERE image_id = $1 ORDER BY finished_at DESC LIMIT 20",
+    )
+    .bind(image_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut results = Vec::with_capacity(scans.len());
+    for s in scans {
+        results.push(json!({
+            "id": s.try_get::<i64, _>("id")?,
+            "scannerId": s.try_get::<Option<i64>, _>("scanner_id")?,
+            "scannerName": s.try_get::<String, _>("scanner_name")?,
+            "policyId": s.try_get::<Option<i64>, _>("policy_id")?,
+            "policyStatus": s.try_get::<bool, _>("policy_status")?,
+            "criticalIssues": s.try_get::<i32, _>("critical_issues")?,
+            "majorIssues": s.try_get::<i32, _>("major_issues")?,
+            "mediumIssues": s.try_get::<i32, _>("medium_issues")?,
+            "lowIssues": s.try_get::<i32, _>("low_issues")?,
+            "negligibleIssues": s.try_get::<i32, _>("negligible_issues")?,
+            "finishedAt": s.try_get::<chrono::DateTime<chrono::Utc>, _>("finished_at")?,
+        }));
+    }
+
+    Ok(Json(json!({
+        "id": r.try_get::<i64, _>("id")?,
+        "url": r.try_get::<String, _>("url")?,
+        "name": r.try_get::<String, _>("name")?,
+        "tag": r.try_get::<String, _>("tag")?,
+        "dockerImageId": r.try_get::<String, _>("docker_image_id")?,
+        "runningInCluster": r.try_get::<bool, _>("running_in_cluster")?,
+        "scanQueued": r.try_get::<bool, _>("scan_queued")?,
+        "criticalIssues": r.try_get::<i32, _>("critical_issues")?,
+        "majorIssues": r.try_get::<i32, _>("major_issues")?,
+        "mediumIssues": r.try_get::<i32, _>("medium_issues")?,
+        "lowIssues": r.try_get::<i32, _>("low_issues")?,
+        "negligibleIssues": r.try_get::<i32, _>("negligible_issues")?,
+        "summary": r.try_get::<String, _>("summary")?,
+        "lastScanned": r.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_scanned")?,
+        "scanResults": results
+    })))
+}
+
+async fn list_scan_issues(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Path(image_results_id): Path<i64>,
+) -> AppResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT id, type, severity, is_compliant, is_fixable, package_name, installed_version, fixed_version, description, extra_data
+         FROM image_scan_results_issues WHERE image_results_id = $1 ORDER BY id LIMIT 1000",
+    )
+    .bind(image_results_id)
+    .fetch_all(&state.db)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<i64, _>("id")?,
+            "cve": r.try_get::<String, _>("type")?,
+            "severity": r.try_get::<String, _>("severity")?,
+            "isCompliant": r.try_get::<bool, _>("is_compliant")?,
+            "isFixable": r.try_get::<bool, _>("is_fixable")?,
+            "packageName": r.try_get::<String, _>("package_name")?,
+            "installedVersion": r.try_get::<String, _>("installed_version")?,
+            "fixedVersion": r.try_get::<String, _>("fixed_version")?,
+            "description": r.try_get::<String, _>("description")?,
+            "extraData": r.try_get::<Value, _>("extra_data")?,
+        }));
+    }
+    Ok(Json(out))
+}
+
+async fn download_scan_issues_csv(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Path(image_results_id): Path<i64>,
+) -> AppResult<impl IntoResponse> {
+    let rows = sqlx::query(
+        "SELECT type, severity, is_compliant, is_fixable, package_name, installed_version, fixed_version
+         FROM image_scan_results_issues WHERE image_results_id = $1 ORDER BY id LIMIT 10000",
+    )
+    .bind(image_results_id)
+    .fetch_all(&state.db)
+    .await?;
+    let mut csv =
+        String::from("cve,severity,compliant,fixable,package,installed_version,fixed_version\n");
+    for r in rows {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{}\n",
+            r.try_get::<String, _>("type")?,
+            r.try_get::<String, _>("severity")?,
+            r.try_get::<bool, _>("is_compliant")?,
+            r.try_get::<bool, _>("is_fixable")?,
+            r.try_get::<String, _>("package_name")?,
+            r.try_get::<String, _>("installed_version")?,
+            r.try_get::<String, _>("fixed_version")?,
+        ));
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"scan-issues.csv\"",
+            ),
+        ],
+        csv,
+    ))
+}
+
+async fn list_policies(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> AppResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT id, name, description, enabled, enforcement, new_scan_grace_period,
+                rescan_grace_period, temp_exception_enabled, temp_exception_days
+         FROM policies WHERE deleted_at IS NULL ORDER BY id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<i64, _>("id")?,
+            "name": r.try_get::<String, _>("name")?,
+            "description": r.try_get::<String, _>("description")?,
+            "enabled": r.try_get::<bool, _>("enabled")?,
+            "enforcement": r.try_get::<bool, _>("enforcement")?,
+            "newScanGracePeriod": r.try_get::<i32, _>("new_scan_grace_period")?,
+            "rescanGracePeriod": r.try_get::<i32, _>("rescan_grace_period")?,
+            "tempExceptionEnabled": r.try_get::<bool, _>("temp_exception_enabled")?,
+            "tempExceptionDays": r.try_get::<i32, _>("temp_exception_days")?,
+        }));
+    }
+    Ok(Json(out))
+}
+
+async fn create_policy(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<PolicyCreateReq>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    let mut tx = state.db.begin().await?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO policies (name, description, enabled, enforcement, new_scan_grace_period,
+                               rescan_grace_period, temp_exception_enabled, temp_exception_days)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+    )
+    .bind(body.name.trim())
+    .bind(&body.description)
+    .bind(body.enabled)
+    .bind(body.enforcement)
+    .bind(body.new_scan_grace_period)
+    .bind(body.rescan_grace_period)
+    .bind(body.temp_exception_enabled)
+    .bind(body.temp_exception_days)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    for s in &body.scanners {
+        sqlx::query(
+            "INSERT INTO scanners (policy_id, name, type, enabled, required, vulnerability_settings)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(id)
+        .bind(s.name.trim())
+        .bind(&s.scanner_type)
+        .bind(s.enabled)
+        .bind(s.required)
+        .bind(&s.vulnerability_settings)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+
+    record_audit(
+        &state.db,
+        "policies",
+        Some(id),
+        "create",
+        Some(user.id),
+        json!({ "name": body.name }),
+    )
+    .await;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_policy(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(policy_id): Path<i64>,
+    Json(body): Json<PolicyCreateReq>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    sqlx::query(
+        "UPDATE policies
+         SET name = $1, description = $2, enabled = $3, enforcement = $4,
+             new_scan_grace_period = $5, rescan_grace_period = $6,
+             temp_exception_enabled = $7, temp_exception_days = $8, updated_at = NOW()
+         WHERE id = $9 AND deleted_at IS NULL",
+    )
+    .bind(body.name.trim())
+    .bind(&body.description)
+    .bind(body.enabled)
+    .bind(body.enforcement)
+    .bind(body.new_scan_grace_period)
+    .bind(body.rescan_grace_period)
+    .bind(body.temp_exception_enabled)
+    .bind(body.temp_exception_days)
+    .bind(policy_id)
+    .execute(&state.db)
+    .await?;
+    record_audit(
+        &state.db,
+        "policies",
+        Some(policy_id),
+        "update",
+        Some(user.id),
+        json!({ "name": body.name }),
+    )
+    .await;
+    Ok(Json(json!({ "id": policy_id, "updated": true })))
+}
+
+async fn delete_policy(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(policy_id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    sqlx::query("UPDATE policies SET deleted_at = NOW() WHERE id = $1")
+        .bind(policy_id)
+        .execute(&state.db)
+        .await?;
+    record_audit(
+        &state.db,
+        "policies",
+        Some(policy_id),
+        "delete",
+        Some(user.id),
+        json!({}),
+    )
+    .await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn list_exceptions(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> AppResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT id, title, reason, exception_type, status, issue_identifier, image_match, alt_severity,
+                is_temp_exception, start_date, end_date
+         FROM exceptions WHERE deleted_at IS NULL ORDER BY id DESC LIMIT 200",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<i64, _>("id")?,
+            "title": r.try_get::<String, _>("title")?,
+            "reason": r.try_get::<String, _>("reason")?,
+            "type": r.try_get::<String, _>("exception_type")?,
+            "status": r.try_get::<String, _>("status")?,
+            "issueIdentifier": r.try_get::<String, _>("issue_identifier")?,
+            "imageMatch": r.try_get::<String, _>("image_match")?,
+            "altSeverity": r.try_get::<Option<String>, _>("alt_severity")?,
+            "isTempException": r.try_get::<bool, _>("is_temp_exception")?,
+            "startDate": r.try_get::<chrono::NaiveDate, _>("start_date")?,
+            "endDate": r.try_get::<Option<chrono::NaiveDate>, _>("end_date")?,
+        }));
+    }
+    Ok(Json(out))
+}
+
+async fn create_exception(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<ExceptionCreateReq>,
+) -> AppResult<Json<Value>> {
+    let effective_status = if user.is_admin_or_above() {
+        body.status
+    } else {
+        "review".to_string()
+    };
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO exceptions (title, reason, exception_type, status, issue_identifier, image_match, alt_severity, start_date, end_date)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+    )
+    .bind(body.title.trim())
+    .bind(&body.reason)
+    .bind(&body.exception_type)
+    .bind(&effective_status)
+    .bind(&body.issue_identifier)
+    .bind(&body.image_match)
+    .bind(&body.alt_severity)
+    .bind(body.start_date)
+    .bind(body.end_date)
+    .fetch_one(&state.db)
+    .await?;
+    record_audit(
+        &state.db,
+        "exceptions",
+        Some(id),
+        "create",
+        Some(user.id),
+        json!({ "title": body.title, "status": effective_status }),
+    )
+    .await;
+    Ok(Json(json!({ "id": id, "status": effective_status })))
+}
+
+async fn update_exception(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<ExceptionCreateReq>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    sqlx::query(
+        "UPDATE exceptions
+         SET title = $1, reason = $2, exception_type = $3, status = $4, issue_identifier = $5,
+             image_match = $6, alt_severity = $7, start_date = $8, end_date = $9, updated_at = NOW()
+         WHERE id = $10 AND deleted_at IS NULL",
+    )
+    .bind(body.title.trim())
+    .bind(&body.reason)
+    .bind(&body.exception_type)
+    .bind(&body.status)
+    .bind(&body.issue_identifier)
+    .bind(&body.image_match)
+    .bind(&body.alt_severity)
+    .bind(body.start_date)
+    .bind(body.end_date)
+    .bind(id)
+    .execute(&state.db)
+    .await?;
+    record_audit(
+        &state.db,
+        "exceptions",
+        Some(id),
+        "update",
+        Some(user.id),
+        json!({ "status": body.status }),
+    )
+    .await;
+    Ok(Json(json!({ "id": id, "updated": true })))
+}
+
+async fn delete_exception(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    sqlx::query("UPDATE exceptions SET deleted_at = NOW() WHERE id = $1")
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+    record_audit(
+        &state.db,
+        "exceptions",
+        Some(id),
+        "delete",
+        Some(user.id),
+        json!({}),
+    )
+    .await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn list_comments(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Path(exception_id): Path<i64>,
+) -> AppResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT id, exception_id, user_id, content, created_at
+         FROM comments WHERE exception_id = $1 AND deleted_at IS NULL ORDER BY created_at ASC",
+    )
+    .bind(exception_id)
+    .fetch_all(&state.db)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<i64, _>("id")?,
+            "exceptionId": r.try_get::<i64, _>("exception_id")?,
+            "userId": r.try_get::<i64, _>("user_id")?,
+            "content": r.try_get::<String, _>("content")?,
+            "createdAt": r.try_get::<chrono::DateTime<chrono::Utc>, _>("created_at")?,
+        }));
+    }
+    Ok(Json(out))
+}
+
+async fn create_comment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<CommentReq>,
+) -> AppResult<Json<Value>> {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO comments (exception_id, user_id, content) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(body.exception_id)
+    .bind(user.id)
+    .bind(body.content.trim())
+    .fetch_one(&state.db)
+    .await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn delete_comment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(comment_id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    let owner_id: i64 =
+        sqlx::query_scalar("SELECT user_id FROM comments WHERE id = $1 AND deleted_at IS NULL")
+            .bind(comment_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| AppError::NotFound("comment not found".into()))?;
+    if !user.is_admin_or_above() && owner_id != user.id {
+        return Err(AppError::Forbidden(
+            "cannot delete another user's comment".into(),
+        ));
+    }
+    sqlx::query("UPDATE comments SET deleted_at = NOW() WHERE id = $1")
+        .bind(comment_id)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn list_tags(State(state): State<AppState>, _user: AuthUser) -> AppResult<Json<Vec<Value>>> {
+    let rows =
+        sqlx::query("SELECT id, name, cluster_id FROM tags WHERE deleted_at IS NULL ORDER BY name")
+            .fetch_all(&state.db)
+            .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<i64, _>("id")?,
+            "name": r.try_get::<String, _>("name")?,
+            "clusterId": r.try_get::<i64, _>("cluster_id")?,
+        }));
+    }
+    Ok(Json(out))
+}
+
+async fn create_tag(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<TagCreateReq>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    let id: i64 =
+        sqlx::query_scalar("INSERT INTO tags (name, cluster_id) VALUES ($1, $2) RETURNING id")
+            .bind(body.name.trim())
+            .bind(body.cluster_id)
+            .fetch_one(&state.db)
+            .await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn delete_tag(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((tag_id, cluster_id)): Path<(i64, i64)>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    sqlx::query("UPDATE tags SET deleted_at = NOW() WHERE id = $1 AND cluster_id = $2")
+        .bind(tag_id)
+        .bind(cluster_id)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn list_registries(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> AppResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT id, name, hostname, login_required, username, auth_type, aliases
+         FROM docker_registries WHERE deleted_at IS NULL ORDER BY id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<i64, _>("id")?,
+            "name": r.try_get::<String, _>("name")?,
+            "hostname": r.try_get::<String, _>("hostname")?,
+            "loginRequired": r.try_get::<bool, _>("login_required")?,
+            "username": r.try_get::<Option<String>, _>("username")?,
+            "authType": r.try_get::<String, _>("auth_type")?,
+            "aliases": r.try_get::<Vec<String>, _>("aliases")?,
+        }));
+    }
+    Ok(Json(out))
+}
+
+async fn create_registry(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<RegistryCreateReq>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    let pw_enc = match &body.password {
+        Some(p) if !p.is_empty() => Some(state.crypto.encrypt(p)?),
+        _ => None,
+    };
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO docker_registries (name, hostname, login_required, username, password_encrypted, auth_type, aliases)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+    )
+    .bind(body.name.trim())
+    .bind(body.hostname.trim())
+    .bind(body.login_required)
+    .bind(&body.username)
+    .bind(&pw_enc)
+    .bind(&body.auth_type)
+    .bind(&body.aliases)
+    .fetch_one(&state.db)
+    .await?;
+    record_audit(
+        &state.db,
+        "docker_registries",
+        Some(id),
+        "create",
+        Some(user.id),
+        json!({ "hostname": body.hostname }),
+    )
+    .await;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_registry(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<RegistryCreateReq>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    let pw_enc = match &body.password {
+        Some(p) if !p.is_empty() && p != "********" => Some(state.crypto.encrypt(p)?),
+        _ => None,
+    };
+    sqlx::query(
+        "UPDATE docker_registries
+         SET name = $1, hostname = $2, login_required = $3, username = $4,
+             password_encrypted = COALESCE($5, password_encrypted),
+             auth_type = $6, aliases = $7, updated_at = NOW()
+         WHERE id = $8 AND deleted_at IS NULL",
+    )
+    .bind(body.name.trim())
+    .bind(body.hostname.trim())
+    .bind(body.login_required)
+    .bind(&body.username)
+    .bind(&pw_enc)
+    .bind(&body.auth_type)
+    .bind(&body.aliases)
+    .bind(id)
+    .execute(&state.db)
+    .await?;
+    record_audit(
+        &state.db,
+        "docker_registries",
+        Some(id),
+        "update",
+        Some(user.id),
+        json!({ "hostname": body.hostname }),
+    )
+    .await;
+    Ok(Json(json!({ "id": id, "updated": true })))
+}
+
+async fn delete_registry(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    sqlx::query("UPDATE docker_registries SET deleted_at = NOW() WHERE id = $1")
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+    record_audit(
+        &state.db,
+        "docker_registries",
+        Some(id),
+        "delete",
+        Some(user.id),
+        json!({}),
+    )
+    .await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/trawler/jobs/claim", post(claim_scan_job))
+        .route(
+            "/api/trawler/jobs/{jobId}/heartbeat",
+            post(heartbeat_scan_job),
+        )
+        .route(
+            "/api/trawler/jobs/{jobId}/complete",
+            post(complete_scan_job),
+        )
+        .route("/api/trawler/jobs/{jobId}/fail", post(fail_scan_job))
+        .route(
+            "/api/clusters/{clusterId}/images",
+            get(list_cluster_images).post(add_cluster_image),
+        )
+        .route(
+            "/api/clusters/{clusterId}/images/{imageId}",
+            get(get_image_scan_detail).delete(delete_cluster_image),
+        )
+        .route(
+            "/api/clusters/{clusterId}/images/{imageId}/rescan",
+            post(trigger_image_rescan),
+        )
+        .route(
+            "/api/images/scan/issues/{imageResultsId}",
+            get(list_scan_issues),
+        )
+        .route(
+            "/api/images/scan/issues/{imageResultsId}/download",
+            get(download_scan_issues_csv),
+        )
+        .route("/api/policies", get(list_policies).post(create_policy))
+        .route(
+            "/api/policies/{policyId}",
+            axum::routing::put(update_policy).delete(delete_policy),
+        )
+        .route("/api/exceptions", get(list_exceptions))
+        .route("/api/exceptions/create", post(create_exception))
+        .route(
+            "/api/exceptions/{id}",
+            axum::routing::put(update_exception).delete(delete_exception),
+        )
+        .route("/api/comments/exception/{exceptionId}", get(list_comments))
+        .route("/api/comments", post(create_comment))
+        .route("/api/comments/{id}", delete(delete_comment))
+        .route("/api/tags", get(list_tags).post(create_tag))
+        .route("/api/tags/{tagId}/{clusterId}", delete(delete_tag))
+        .route(
+            "/api/docker-registries",
+            get(list_registries).post(create_registry),
+        )
+        .route(
+            "/api/docker-registries/{id}",
+            axum::routing::put(update_registry).delete(delete_registry),
+        )
+}

@@ -1,0 +1,58 @@
+# cargo-deny policy for m9sweeper v2 (/rewrite)
+# Enforces minimal dependencies, pure-Rust TLS (no OpenSSL), and clean licenses.
+
+[graph]
+all-features = false
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+ignore = []
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "MPL-2.0",
+    "CC0-1.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    # Pure-Rust TLS only (rustls) — ban OpenSSL & native-tls
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "native-tls" },
+    # Ban RabbitMQ clients (PostgreSQL SKIP LOCKED is used instead)
+    { name = "lapin" },
+    { name = "amqprs" },
+    # Ban monolithic AWS SDK crates (use lightweight SigV4 + reqwest)
+    { name = "aws-sdk-ecr" },
+    { name = "aws-sdk-s3" },
+    { name = "aws-config" },
+    # Ban unnecessary heavy frameworks/proc-macro crates replaced by tiny std modules
+    { name = "kube" },
+    { name = "k8s-openapi" },
+    { name = "jsonwebtoken" },
+    { name = "utoipa" },
+    { name = "rust-embed" },
+    { name = "prometheus-client" },
+    { name = "clap" },
+    { name = "thiserror" },
+    { name = "croner" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

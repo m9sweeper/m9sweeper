@@ -1,0 +1,34 @@
+# syntax=docker/dockerfile:1.7
+# Stage 1: Build Pure Svelte 5 + DaisyUI v5 SPA & /docs (pre-compressed .br + .gz)
+FROM node:24-alpine AS ui-builder
+WORKDIR /src
+COPY frontend/package.json frontend/package-lock.json* ./frontend/
+RUN cd frontend && npm ci --no-audit --no-fund
+COPY frontend ./frontend
+RUN cd frontend && npm run check && npm run build
+
+COPY docs/package.json docs/package-lock.json* ./docs/
+RUN cd docs && npm install --no-audit --no-fund
+COPY docs ./docs
+RUN cd docs && npm run check && npm run build
+
+# Stage 2: Build static Rust musl m9-dash binary (zero OpenSSL, embeds frontend/dist + docs/dist)
+FROM rust:1.100-alpine AS rust-builder
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY Cargo.toml Cargo.lock* rust-toolchain.toml ./
+COPY crates ./crates
+COPY --from=ui-builder /src/frontend/dist ./frontend/dist
+COPY --from=ui-builder /src/docs/dist ./docs/dist
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release -p m9-dash && \
+    cp target/release/m9-dash /usr/local/bin/m9-dash
+
+# Stage 3: Distroless static non-root runtime (0 OS packages, 0 shell, UID 1050)
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=rust-builder /usr/local/bin/m9-dash /m9-dash
+USER 1050:1050
+EXPOSE 3000
+ENTRYPOINT ["/m9-dash"]
+CMD ["serve"]

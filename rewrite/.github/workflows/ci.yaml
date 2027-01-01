@@ -1,0 +1,50 @@
+name: m9sweeper v2 CI
+
+on:
+  pull_request:
+    paths:
+      - 'rewrite/**'
+  push:
+    branches: ['main']
+    paths:
+      - 'rewrite/**'
+
+defaults:
+  run:
+    working-directory: rewrite
+
+jobs:
+  rust-quality:
+    name: Rust Format, Clippy, Audit & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --lib
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: rewrite/Cargo.toml
+          arguments: check
+
+  frontend-quality:
+    name: Svelte 5 Check, Zero-Dep Gate, Vitest & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: rewrite/frontend/package-lock.json
+      - name: Enforce zero runtime npm dependencies
+        run: |
+          node -e 'const pkg = require("./frontend/package.json"); if (Object.keys(pkg.dependencies || {}).length !== 0) { console.error("Runtime dependencies are banned!"); process.exit(1); }'
+      - run: npm --prefix frontend ci
+      - run: npm --prefix frontend run check
+      - run: npm --prefix frontend test
+      - run: npm --prefix frontend run build

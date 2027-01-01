@@ -1,0 +1,17 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Frontend & Docs
+/frontend/node_modules/
+/frontend/dist/
+/docs/node_modules/
+/docs/dist/
+
+# Tests & Local State
+/tests/e2e/node_modules/
+/tests/e2e/playwright-report/
+/tests/e2e/test-results/
+.env
+.env.local
+*.log
