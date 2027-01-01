@@ -26,7 +26,6 @@ pub struct AppConfig {
     pub server_mode: ServerMode,
     pub admission_default_action: AdmissionDefaultAction,
     pub cron_enabled: bool,
-    #[allow(dead_code)]
     pub metrics_token: Option<String>,
     pub file_storage_dir: String,
     pub session_ttl_hours: i64,

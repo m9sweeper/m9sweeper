@@ -21,7 +21,7 @@ use crate::{
 const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024; // 10 MB
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UserCreateReq {
     first_name: String,
     last_name: String,
@@ -34,7 +34,7 @@ struct UserCreateReq {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UserUpdateReq {
     first_name: String,
     last_name: String,
@@ -47,7 +47,7 @@ struct UserUpdateReq {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProfileUpdateReq {
     first_name: String,
     last_name: String,
@@ -56,12 +56,79 @@ struct ProfileUpdateReq {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ApiKeyCreateReq {
     name: String,
     user_id: Option<i64>,
     #[serde(default = "default_true")]
     is_active: bool,
+}
+
+/// Validates user role assignment & privilege boundaries for `create_user` / `update_user`.
+/// - Every authority ID must be a known role (`1..=7`).
+/// - Non-SuperAdmin `ADMIN` users may ONLY assign `ADMIN` (2) and `READ_ONLY` (3), and may NOT
+///   modify accounts holding `SUPER_ADMIN` (1) or machine service roles (`4..=7`).
+/// - No user may self-modify their own roles or deactivate themselves via `PUT /api/users/{id}`.
+pub fn validate_role_assignment(
+    actor: &AuthUser,
+    target_id: Option<i64>,
+    target_existing_roles: &[i16],
+    requested_roles: &[i16],
+    requested_is_active: Option<bool>,
+) -> AppResult<()> {
+    for &rid in requested_roles {
+        if !(1..=7).contains(&rid) {
+            return Err(AppError::BadRequest(format!("invalid authority id: {rid}")));
+        }
+    }
+
+    if let Some(tid) = target_id
+        && tid == actor.id
+    {
+        if requested_is_active == Some(false) {
+            return Err(AppError::Forbidden(
+                "cannot deactivate your own account".into(),
+            ));
+        }
+        if !requested_roles.is_empty() {
+            let mut cur = target_existing_roles.to_vec();
+            cur.sort_unstable();
+            cur.dedup();
+            let mut req = requested_roles.to_vec();
+            req.sort_unstable();
+            req.dedup();
+            if cur != req {
+                return Err(AppError::Forbidden(
+                    "cannot modify your own authorities".into(),
+                ));
+            }
+        }
+    }
+
+    if !actor.is_super_admin() {
+        let is_privileged_or_service =
+            |rid: i16| rid == Authority::SuperAdmin.id() || (4..=7).contains(&rid);
+        if target_existing_roles
+            .iter()
+            .copied()
+            .any(is_privileged_or_service)
+        {
+            return Err(AppError::Forbidden(
+                "only SuperAdmin can modify SuperAdmin or service-role accounts".into(),
+            ));
+        }
+        if requested_roles
+            .iter()
+            .copied()
+            .any(is_privileged_or_service)
+        {
+            return Err(AppError::Forbidden(
+                "only SuperAdmin can assign SuperAdmin or service roles".into(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -177,13 +244,20 @@ async fn create_user(
     Json(body): Json<UserCreateReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    if !user.is_super_admin() && body.authorities.contains(&Authority::SuperAdmin.id()) {
-        return Err(AppError::Forbidden(
-            "only SuperAdmin can assign SuperAdmin role".into(),
-        ));
+    let email = body.email.trim();
+    if email.is_empty() || !email.contains('@') || email.len() > 254 {
+        return Err(AppError::BadRequest("valid email address required".into()));
     }
+    validate_role_assignment(&user, None, &[], &body.authorities, Some(true))?;
     let pw_hash = match &body.password {
-        Some(p) if !p.is_empty() => Some(hash_password(p)?),
+        Some(p) if !p.is_empty() => {
+            if p.len() < 12 {
+                return Err(AppError::BadRequest(
+                    "password must be at least 12 characters".into(),
+                ));
+            }
+            Some(hash_password(p)?)
+        }
         _ => None,
     };
     let id: i64 = sqlx::query_scalar(
@@ -258,20 +332,20 @@ async fn update_user(
     Json(body): Json<UserUpdateReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    if !user.is_super_admin() {
-        let target_is_sa: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM user_authorities WHERE user_id = $1 AND authority_id = $2 AND active = TRUE)",
-        )
-        .bind(target_id)
-        .bind(Authority::SuperAdmin.id())
-        .fetch_one(&state.db)
-        .await?;
-        if target_is_sa || body.authorities.contains(&Authority::SuperAdmin.id()) {
-            return Err(AppError::Forbidden(
-                "only SuperAdmin can modify or assign SuperAdmin accounts".into(),
-            ));
-        }
-    }
+    let target_existing_roles: Vec<i16> = sqlx::query_scalar(
+        "SELECT authority_id FROM user_authorities WHERE user_id = $1 AND active = TRUE",
+    )
+    .bind(target_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    validate_role_assignment(
+        &user,
+        Some(target_id),
+        &target_existing_roles,
+        &body.authorities,
+        Some(body.is_active),
+    )?;
 
     sqlx::query(
         "UPDATE users SET first_name = $1, last_name = $2, phone = $3, is_active = $4, updated_at = NOW()
@@ -302,6 +376,16 @@ async fn update_user(
         }
     }
 
+    // Revoke active sessions immediately on deactivation or role modification (for other users)
+    if !body.is_active || (!body.authorities.is_empty() && target_id != user.id) {
+        let _ = sqlx::query(
+            "UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(target_id)
+        .execute(&state.db)
+        .await;
+    }
+
     record_audit(
         &state.db,
         "users",
@@ -314,8 +398,9 @@ async fn update_user(
     Ok(Json(json!({ "id": target_id, "updated": true })))
 }
 
-async fn get_own_profile(user: AuthUser) -> Json<AuthUser> {
-    Json(user)
+async fn get_own_profile(user: AuthUser) -> AppResult<Json<AuthUser>> {
+    user.require_human()?;
+    Ok(Json(user))
 }
 
 async fn update_own_profile(
@@ -323,12 +408,13 @@ async fn update_own_profile(
     user: AuthUser,
     Json(body): Json<ProfileUpdateReq>,
 ) -> AppResult<Json<Value>> {
+    user.require_human()?;
     sqlx::query(
         "UPDATE users SET first_name = $1, last_name = $2, phone = $3, updated_at = NOW() WHERE id = $4",
     )
-    .bind(&body.first_name)
-    .bind(&body.last_name)
-    .bind(&body.phone)
+    .bind(body.first_name.trim())
+    .bind(body.last_name.trim())
+    .bind(body.phone.trim())
     .bind(user.id)
     .execute(&state.db)
     .await?;
@@ -392,8 +478,19 @@ async fn create_api_key(
     Json(body): Json<ApiKeyCreateReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin])?;
-    let (prefix, full_secret, hash) = generate_api_key();
     let owner_id = body.user_id.unwrap_or(user.id);
+    let owner_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND is_active = TRUE AND deleted_at IS NULL)",
+    )
+    .bind(owner_id)
+    .fetch_one(&state.db)
+    .await?;
+    if !owner_exists {
+        return Err(AppError::BadRequest(
+            "target API key owner user does not exist or is inactive".into(),
+        ));
+    }
+    let (prefix, full_secret, hash) = generate_api_key();
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO api_keys (name, key_prefix, key_hash, user_id, is_active)
          VALUES ($1, $2, $3, $4, $5) RETURNING id",
@@ -412,7 +509,7 @@ async fn create_api_key(
         Some(id),
         "create",
         Some(user.id),
-        json!({ "name": body.name, "keyPrefix": prefix }),
+        json!({ "name": body.name, "keyPrefix": prefix, "ownerUserId": owner_id }),
     )
     .await;
 
@@ -629,8 +726,12 @@ async fn upsert_site_settings(
     Ok(Json(json!({ "updated": items.len() })))
 }
 
-async fn get_common_config(State(state): State<AppState>, _user: AuthUser) -> Json<Value> {
-    Json(json!({
+async fn get_common_config(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> AppResult<Json<Value>> {
+    user.require_human()?;
+    Ok(Json(json!({
         "baseUrl": state.config.base_url,
         "version": m9_shared::APP_VERSION,
         "features": {
@@ -638,7 +739,7 @@ async fn get_common_config(State(state): State<AppState>, _user: AuthUser) -> Js
             "smtp": state.mailer.is_configured(),
             "s3": false
         }
-    }))
+    })))
 }
 
 async fn upload_file(
@@ -764,4 +865,90 @@ pub fn router() -> Router<AppState> {
         .route("/common/get-config", get(get_common_config))
         .route("/common/file-management/upload", post(upload_file))
         .route("/common/file-management/{fileId}", get(download_file))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn mk_user(id: i64, authorities: Vec<Authority>) -> AuthUser {
+        AuthUser {
+            id,
+            email: format!("u{id}@m9.local"),
+            first_name: "Test".into(),
+            last_name: "User".into(),
+            authorities,
+        }
+    }
+
+    #[test]
+    fn admin_cannot_escalate_to_super_admin_or_service_roles_or_self_modify() {
+        let admin = mk_user(10, vec![Authority::Admin]);
+        let sa = mk_user(1, vec![Authority::SuperAdmin]);
+
+        // Admin CAN assign ADMIN (2) or READ_ONLY (3) to another standard user
+        assert!(validate_role_assignment(&admin, Some(20), &[3], &[2], Some(true)).is_ok());
+
+        // Admin CANNOT assign SUPER_ADMIN (1)
+        assert!(validate_role_assignment(&admin, Some(20), &[3], &[1], Some(true)).is_err());
+
+        // Admin CANNOT assign machine service roles (TRAWLER=4, FALCO=5, KUBE_BENCH=6, KUBE_HUNTER=7)
+        for svc_role in [4, 5, 6, 7] {
+            assert!(
+                validate_role_assignment(&admin, Some(20), &[3], &[svc_role], Some(true)).is_err(),
+                "Admin must not assign service role {svc_role}"
+            );
+        }
+
+        // Admin CANNOT modify an existing SuperAdmin or service-role account
+        assert!(validate_role_assignment(&admin, Some(1), &[1], &[3], Some(true)).is_err());
+        assert!(validate_role_assignment(&admin, Some(50), &[4], &[3], Some(false)).is_err());
+
+        // Neither Admin nor SuperAdmin can deactivate themselves or change their own roles
+        assert!(validate_role_assignment(&admin, Some(10), &[2], &[2], Some(false)).is_err());
+        assert!(validate_role_assignment(&sa, Some(1), &[1], &[1], Some(false)).is_err());
+        assert!(validate_role_assignment(&sa, Some(1), &[1], &[3], Some(true)).is_err());
+
+        // Unknown authority IDs rejected
+        assert!(validate_role_assignment(&sa, Some(20), &[3], &[99], Some(true)).is_err());
+    }
+
+    #[test]
+    fn profile_update_dto_rejects_mass_assignment_fields() {
+        // Legitimate profile update succeeds
+        let ok: Result<ProfileUpdateReq, _> =
+            serde_json::from_str(r#"{"firstName":"Alice","lastName":"Smith","phone":"555-0100"}"#);
+        assert!(ok.is_ok());
+
+        // Attempting to smuggle authorities, isActive, or email into own profile MUST fail
+        for payload in [
+            r#"{"firstName":"Alice","lastName":"Smith","authorities":[1]}"#,
+            r#"{"firstName":"Alice","lastName":"Smith","isActive":true}"#,
+            r#"{"firstName":"Alice","lastName":"Smith","email":"super.admin@m9sweeper.io"}"#,
+        ] {
+            let res: Result<ProfileUpdateReq, _> = serde_json::from_str(payload);
+            assert!(
+                res.is_err(),
+                "mass assignment payload must be rejected: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_accounts_are_rejected_by_require_human() {
+        for role in [
+            Authority::Trawler,
+            Authority::Falco,
+            Authority::KubeBench,
+            Authority::KubeHunter,
+        ] {
+            let svc = mk_user(99, vec![role]);
+            assert!(svc.require_human().is_err());
+        }
+        for role in [Authority::SuperAdmin, Authority::Admin, Authority::ReadOnly] {
+            let human = mk_user(2, vec![role]);
+            assert!(human.require_human().is_ok());
+        }
+    }
 }

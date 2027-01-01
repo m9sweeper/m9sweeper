@@ -28,9 +28,10 @@ const fn default_limit() -> i64 {
 
 async fn vulnerability_export(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<ReportQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
+    user.require_human()?;
     let limit = q.limit.clamp(1, 500);
     let rows = sqlx::query(
         "SELECT i.id AS image_id, i.cluster_id, i.url, i.name, i.tag, i.running_in_cluster,
@@ -65,9 +66,10 @@ async fn vulnerability_export(
 
 async fn vulnerability_export_csv(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<ReportQuery>,
 ) -> AppResult<impl IntoResponse> {
+    user.require_human()?;
     let rows = sqlx::query(
         "SELECT i.url, i.name, i.tag, iss.type AS cve, iss.severity, iss.is_fixable, iss.package_name, iss.installed_version, iss.fixed_version
          FROM images i
@@ -81,36 +83,35 @@ async fn vulnerability_export_csv(
     .await?;
     let mut csv = String::from("image,cve,severity,fixable,package,installed,fixed\n");
     for r in rows {
-        csv.push_str(&format!(
-            "\"{}/{}:{}\",{},{},{},{},{},{}\n",
+        let img = format!(
+            "{}/{}:{}",
             r.try_get::<String, _>("url")?,
             r.try_get::<String, _>("name")?,
             r.try_get::<String, _>("tag")?,
-            r.try_get::<String, _>("cve")?,
-            r.try_get::<String, _>("severity")?,
+        );
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{}\n",
+            crate::api::csv::escape_csv_field(&img),
+            crate::api::csv::escape_csv_field(&r.try_get::<String, _>("cve")?),
+            crate::api::csv::escape_csv_field(&r.try_get::<String, _>("severity")?),
             r.try_get::<bool, _>("is_fixable")?,
-            r.try_get::<String, _>("package_name")?,
-            r.try_get::<String, _>("installed_version")?,
-            r.try_get::<String, _>("fixed_version")?,
+            crate::api::csv::escape_csv_field(&r.try_get::<String, _>("package_name")?),
+            crate::api::csv::escape_csv_field(&r.try_get::<String, _>("installed_version")?),
+            crate::api::csv::escape_csv_field(&r.try_get::<String, _>("fixed_version")?),
         ));
     }
-    Ok((
-        [
-            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"vulnerability-export.csv\"",
-            ),
-        ],
+    Ok(crate::api::csv::csv_download_response(
+        "vulnerability-export.csv",
         csv,
     ))
 }
 
 async fn running_vulnerabilities(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<ReportQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
+    user.require_human()?;
     let rows = sqlx::query(
         "SELECT id, cluster_id, url, name, tag, critical_issues, major_issues, medium_issues, low_issues, negligible_issues, last_scanned
          FROM images
@@ -140,9 +141,10 @@ async fn running_vulnerabilities(
 
 async fn worst_images(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<ReportQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
+    user.require_human()?;
     let limit = q.limit.clamp(1, 50);
     let rows = sqlx::query(
         "SELECT id, cluster_id, url, name, tag, critical_issues, major_issues, medium_issues, low_issues
@@ -172,9 +174,10 @@ async fn worst_images(
 
 async fn historical_vulnerabilities(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<ReportQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
+    user.require_human()?;
     let rows = sqlx::query(
         "SELECT h.saved_date,
                 COALESCE(SUM(i.critical_issues), 0)::BIGINT AS critical,
@@ -205,9 +208,10 @@ async fn historical_vulnerabilities(
 
 async fn vulnerability_difference(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<ReportQuery>,
 ) -> AppResult<Json<Value>> {
+    user.require_human()?;
     let start = q.start_date.unwrap_or_default();
     let end = q.end_date.unwrap_or_default();
     let row = sqlx::query(
@@ -364,9 +368,10 @@ async fn vulnerability_difference(
 /// SARIF 2.1.0 export compatible with GitHub Security Code Scanning & GitLab Security Dashboards.
 async fn sarif_export(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<ReportQuery>,
 ) -> AppResult<impl IntoResponse> {
+    user.require_human()?;
     let rows = sqlx::query(
         "SELECT i.url || '/' || i.name || ':' || i.tag AS image_ref,
                 iss.type AS cve, iss.severity, iss.package_name,
@@ -453,9 +458,10 @@ async fn sarif_export(
 
 async fn security_audit_report(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<ReportQuery>,
 ) -> AppResult<impl IntoResponse> {
+    user.require_human()?;
     let cid = q.cluster_id.unwrap_or(1);
     let cluster_name: String = sqlx::query_scalar("SELECT name FROM clusters WHERE id = $1")
         .bind(cid)

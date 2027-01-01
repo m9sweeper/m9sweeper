@@ -47,6 +47,17 @@ impl AuthUser {
     pub fn is_admin_or_above(&self) -> bool {
         self.authorities.iter().any(|a| a.is_admin_or_above())
     }
+
+    pub fn is_human(&self) -> bool {
+        self.has_any(&[Authority::SuperAdmin, Authority::Admin, Authority::ReadOnly])
+    }
+
+    /// Requires a human UI/API role (`SUPER_ADMIN`, `ADMIN`, or `READ_ONLY`), blocking machine-only
+    /// service accounts (`TRAWLER`, `FALCO`, `KUBE_BENCH`, `KUBE_HUNTER`) from reading or mutating
+    /// human control-plane resources.
+    pub fn require_human(&self) -> AppResult<()> {
+        self.require_any(&[Authority::SuperAdmin, Authority::Admin, Authority::ReadOnly])
+    }
 }
 
 fn parse_authority(raw: &str) -> Option<Authority> {
@@ -186,8 +197,15 @@ impl FromRequestParts<AppState> for AuthUser {
             return authenticate_session(&state.db, token).await;
         }
 
-        // 3. Query `?key=` for legacy webhook senders (Falco/kube-bench/kube-hunter)
-        if let Ok(Query(q)) = Query::<KeyQuery>::from_request_parts(parts, state).await
+        // 3. Query `?key=` ONLY for legacy webhook ingestion paths (Falco/kube-bench/kube-hunter/pentest)
+        // to prevent API key leakage via URLs on human control-plane endpoints.
+        let path = parts.uri.path();
+        let allow_query_key = path.starts_with("/api/falco/")
+            || path.starts_with("/api/kube-bench/")
+            || path.starts_with("/api/kubehunter/")
+            || path.starts_with("/api/cluster-pentest/");
+        if allow_query_key
+            && let Ok(Query(q)) = Query::<KeyQuery>::from_request_parts(parts, state).await
             && let Some(key) = q.key.filter(|k| !k.is_empty())
         {
             return authenticate_api_key(&state.db, &key).await;

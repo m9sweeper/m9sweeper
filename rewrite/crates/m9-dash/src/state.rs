@@ -1,11 +1,60 @@
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use sqlx::PgPool;
 
 use crate::{config::AppConfig, crypto::CryptoService, mailer::Mailer};
+
+const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
+const MAX_LOGIN_FAILURES: usize = 10;
+const MAX_TRACKED_KEYS: usize = 4096;
+
+/// Bounded in-memory sliding-window brute-force guard for interactive login endpoints.
+#[derive(Default)]
+pub struct LoginRateLimiter {
+    attempts: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl LoginRateLimiter {
+    pub fn check_allowed(&self, key: &str) -> bool {
+        let Ok(mut map) = self.attempts.lock() else {
+            return true;
+        };
+        let norm = key.trim().to_ascii_lowercase();
+        let now = Instant::now();
+        if let Some(entries) = map.get_mut(&norm) {
+            entries.retain(|t| now.duration_since(*t) < LOGIN_WINDOW);
+            return entries.len() < MAX_LOGIN_FAILURES;
+        }
+        true
+    }
+
+    pub fn record_failure(&self, key: &str) {
+        let Ok(mut map) = self.attempts.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if map.len() >= MAX_TRACKED_KEYS {
+            map.retain(|_, v| {
+                v.retain(|t| now.duration_since(*t) < LOGIN_WINDOW);
+                !v.is_empty()
+            });
+        }
+        let norm = key.trim().to_ascii_lowercase();
+        let entries = map.entry(norm).or_default();
+        entries.retain(|t| now.duration_since(*t) < LOGIN_WINDOW);
+        entries.push(now);
+    }
+
+    pub fn clear(&self, key: &str) {
+        if let Ok(mut map) = self.attempts.lock() {
+            map.remove(&key.trim().to_ascii_lowercase());
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -15,6 +64,7 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub mailer: Arc<Mailer>,
     pub metrics_cache: Arc<Mutex<Option<(Instant, String)>>>,
+    pub login_limiter: Arc<LoginRateLimiter>,
 }
 
 impl AppState {
@@ -32,6 +82,7 @@ impl AppState {
             http,
             mailer,
             metrics_cache: Arc::new(Mutex::new(None)),
+            login_limiter: Arc::new(LoginRateLimiter::default()),
         })
     }
 }

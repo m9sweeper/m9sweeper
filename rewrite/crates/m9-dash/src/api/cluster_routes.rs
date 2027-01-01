@@ -942,9 +942,10 @@ async fn list_k8s_images(
 /// Live 6-component health probes for Cluster Setup & Operations checklist.
 async fn cluster_health_probes(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(cluster_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
+    user.require_human()?;
     let cluster_row = sqlx::query(
         "SELECT name, kube_config_encrypted, is_enforcement_enabled, is_image_scanning_enforcement_enabled
          FROM clusters WHERE id = $1 AND deleted_at IS NULL",

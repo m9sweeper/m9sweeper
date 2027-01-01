@@ -220,7 +220,35 @@ fn merge_preserved_secrets(mut incoming: Value, existing: &Value) -> Value {
     incoming
 }
 
+fn cookie_secure_attr(state: &AppState) -> &'static str {
+    if state.config.base_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    }
+}
+
+fn build_auth_cookie(state: &AppState, name: &str, value: &str, max_age: i64) -> String {
+    let secure = cookie_secure_attr(state);
+    format!("{name}={value}; HttpOnly{secure}; SameSite=Lax; Path=/; Max-Age={max_age}")
+}
+
+/// Validates external OAuth2 authorization/token URLs (blocks `javascript:`, `file:`, etc.).
+pub fn validate_external_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("https://")
+        || trimmed.starts_with("http://localhost")
+        || trimmed.starts_with("http://127.0.0.1")
+}
+
 async fn create_session_cookie(state: &AppState, user_id: i64) -> AppResult<(HeaderMap, AuthUser)> {
+    let user = load_user_by_id(&state.db, user_id).await?;
+    if !user.is_human() {
+        return Err(AppError::Forbidden(
+            "service accounts cannot establish interactive browser sessions".into(),
+        ));
+    }
+
     let raw_token = generate_opaque_token();
     let token_hash = sha256_hex(&raw_token);
     let expires_at = Utc::now() + Duration::hours(state.config.session_ttl_hours);
@@ -232,16 +260,8 @@ async fn create_session_cookie(state: &AppState, user_id: i64) -> AppResult<(Hea
         .execute(&state.db)
         .await?;
 
-    let user = load_user_by_id(&state.db, user_id).await?;
     let max_age = state.config.session_ttl_hours * 3600;
-    let secure_attr = if state.config.base_url.starts_with("https://") {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!(
-        "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly{secure_attr}; SameSite=Lax; Path=/; Max-Age={max_age}"
-    );
+    let cookie = build_auth_cookie(state, SESSION_COOKIE_NAME, &raw_token, max_age);
     let mut headers = HeaderMap::new();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         headers.insert(header::SET_COOKIE, hv);
@@ -316,8 +336,13 @@ async fn list_authorities(
         .await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
+        let id: i16 = r.try_get("id")?;
+        // Non-SuperAdmin Admins may only assign ADMIN (2) and READ_ONLY (3)
+        if !user.is_super_admin() && id != Authority::Admin.id() && id != Authority::ReadOnly.id() {
+            continue;
+        }
         out.push(json!({
-            "id": r.try_get::<i16, _>("id")?,
+            "id": id,
             "type": r.try_get::<String, _>("type")?
         }));
     }
@@ -328,27 +353,43 @@ async fn local_login(
     State(state): State<AppState>,
     Json(body): Json<LocalLoginRequest>,
 ) -> AppResult<impl IntoResponse> {
+    let email = body.email.trim();
+    if email.is_empty() || body.password.is_empty() {
+        return Err(AppError::Unauthorized("invalid email or password".into()));
+    }
+    if !state.login_limiter.check_allowed(email) {
+        return Err(AppError::TooManyRequests(
+            "too many failed login attempts; please try again later".into(),
+        ));
+    }
+
     let row = sqlx::query(
         "SELECT id, password_hash FROM users
-         WHERE LOWER(email) = LOWER($1) AND is_active = TRUE AND deleted_at IS NULL",
+         WHERE LOWER(email) = LOWER($1) AND source_system = 'local' AND is_active = TRUE AND deleted_at IS NULL",
     )
-    .bind(body.email.trim())
+    .bind(email)
     .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::Unauthorized("invalid email or password".into()))?;
+    .await?;
+
+    let Some(row) = row else {
+        state.login_limiter.record_failure(email);
+        return Err(AppError::Unauthorized("invalid email or password".into()));
+    };
 
     let user_id: i64 = row.try_get("id")?;
     let pw_hash: Option<String> = row.try_get("password_hash")?;
     let Some(hash) = pw_hash else {
-        return Err(AppError::Unauthorized(
-            "password login not enabled for account".into(),
-        ));
+        // Uniform error prevents enumerating SSO or unactivated accounts
+        state.login_limiter.record_failure(email);
+        return Err(AppError::Unauthorized("invalid email or password".into()));
     };
     if !verify_password(&body.password, &hash) {
+        state.login_limiter.record_failure(email);
         return Err(AppError::Unauthorized("invalid email or password".into()));
     }
 
     let (headers, user) = create_session_cookie(&state, user_id).await?;
+    state.login_limiter.clear(email);
     Ok((StatusCode::OK, headers, Json(json!({ "user": user }))))
 }
 
@@ -357,9 +398,16 @@ async fn ldap_login(
     Path(provider_id): Path<i64>,
     Json(body): Json<LdapLoginRequest>,
 ) -> AppResult<impl IntoResponse> {
-    if body.username.trim().is_empty() || body.password.is_empty() {
+    let username = body.username.trim();
+    if username.is_empty() || body.password.is_empty() {
         return Err(AppError::Unauthorized(
             "username and password required".into(),
+        ));
+    }
+    let limiter_key = format!("ldap:{provider_id}:{username}");
+    if !state.login_limiter.check_allowed(&limiter_key) {
+        return Err(AppError::TooManyRequests(
+            "too many failed login attempts; please try again later".into(),
         ));
     }
     let encrypted: String = sqlx::query_scalar(
@@ -438,11 +486,16 @@ async fn ldap_login(
         .unwrap_or_default();
 
     // Verify user password via direct bind
-    ldap.simple_bind(&user_dn, &body.password)
+    if ldap
+        .simple_bind(&user_dn, &body.password)
         .await
-        .map_err(|_| AppError::Unauthorized("invalid LDAP credentials".into()))?
-        .success()
-        .map_err(|_| AppError::Unauthorized("invalid LDAP credentials".into()))?;
+        .ok()
+        .and_then(|r| r.success().ok())
+        .is_none()
+    {
+        state.login_limiter.record_failure(&limiter_key);
+        return Err(AppError::Unauthorized("invalid LDAP credentials".into()));
+    }
 
     // Resolve group memberships
     let mut matched_groups = Vec::new();
@@ -500,12 +553,13 @@ async fn ldap_login(
         &email,
         &first_name,
         &last_name,
-        &format!("ldap:{provider_id}"),
+        "ldap",
         authority,
     )
     .await?;
 
     let (headers, user) = create_session_cookie(&state, user_id).await?;
+    state.login_limiter.clear(&limiter_key);
     Ok((StatusCode::OK, headers, Json(json!({ "user": user }))))
 }
 
@@ -527,7 +581,10 @@ async fn oauth2_start(
     let auth_uri = cfg
         .get("authorizationUri")
         .and_then(Value::as_str)
-        .ok_or_else(|| AppError::BadRequest("provider missing authorizationUri".into()))?;
+        .filter(|u| validate_external_http_url(u))
+        .ok_or_else(|| {
+            AppError::BadRequest("provider missing valid HTTPS authorizationUri".into())
+        })?;
     let client_id = cfg
         .get("clientId")
         .and_then(Value::as_str)
@@ -564,9 +621,7 @@ async fn oauth2_start(
     );
 
     let mut headers = HeaderMap::new();
-    let cookie = format!(
-        "{OAUTH_STATE_COOKIE}={state_payload}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600"
-    );
+    let cookie = build_auth_cookie(&state, OAUTH_STATE_COOKIE, &state_payload, 600);
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         headers.insert(header::SET_COOKIE, hv);
     }
@@ -595,10 +650,9 @@ async fn finish_oauth2_callback(
     params: OAuthCallbackParams,
 ) -> (HeaderMap, Redirect) {
     let mut clear_headers = HeaderMap::new();
-    clear_headers.insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("m9_oauth_state=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
-    );
+    if let Ok(hv) = HeaderValue::from_str(&build_auth_cookie(state, OAUTH_STATE_COOKIE, "", 0)) {
+        clear_headers.insert(header::SET_COOKIE, hv);
+    }
 
     if let Some(err) = params.error {
         return (
@@ -669,6 +723,12 @@ async fn finish_oauth2_callback(
         .get("accessTokenUri")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if !validate_external_http_url(token_uri) {
+        return (
+            clear_headers,
+            Redirect::temporary("/public/login-error?reason=invalid_token_uri"),
+        );
+    }
     let client_id = cfg.get("clientId").and_then(Value::as_str).unwrap_or("");
     let client_secret = cfg
         .get("clientSecret")
@@ -731,7 +791,7 @@ async fn finish_oauth2_callback(
         &email,
         email.split('@').next().unwrap_or("SSO"),
         "User",
-        &format!("oauth2:{provider_id}"),
+        "oauth2",
         Authority::ReadOnly,
     )
     .await
@@ -748,10 +808,9 @@ async fn finish_oauth2_callback(
             Redirect::temporary("/public/login-error?reason=session_create_failed"),
         );
     };
-    sess_headers.append(
-        header::SET_COOKIE,
-        HeaderValue::from_static("m9_oauth_state=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
-    );
+    if let Ok(hv) = HeaderValue::from_str(&build_auth_cookie(state, OAUTH_STATE_COOKIE, "", 0)) {
+        sess_headers.append(header::SET_COOKIE, hv);
+    }
     (sess_headers, Redirect::temporary("/private/dashboard"))
 }
 
@@ -761,12 +820,17 @@ fn extract_email_from_oauth_tokens(token_json: &Value) -> Option<String> {
         if parts.len() >= 2
             && let Ok(decoded) = URL_SAFE_NO_PAD.decode(parts[1])
             && let Ok(claims) = serde_json::from_slice::<Value>(&decoded)
-            && let Some(email) = claims
+        {
+            if claims.get("email_verified").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            if let Some(email) = claims
                 .get("email")
                 .or_else(|| claims.get("preferred_username"))
                 .and_then(Value::as_str)
-        {
-            return Some(email.to_string());
+            {
+                return Some(email.to_string());
+            }
         }
     }
     None
@@ -780,14 +844,28 @@ async fn upsert_external_user(
     source_system: &str,
     authority: Authority,
 ) -> AppResult<i64> {
-    if let Some(existing_id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND deleted_at IS NULL",
+    if let Some(existing) = sqlx::query(
+        "SELECT id, source_system, is_active FROM users WHERE LOWER(email) = LOWER($1) AND deleted_at IS NULL",
     )
     .bind(email)
     .fetch_optional(db)
     .await?
     {
-        if source_system.starts_with("ldap:") {
+        let existing_id: i64 = existing.try_get("id")?;
+        let existing_source: String = existing.try_get("source_system")?;
+        let existing_active: bool = existing.try_get("is_active")?;
+
+        // Prevent SSO account takeover of local accounts (e.g. local SuperAdmin) or cross-IdP collision
+        if existing_source != source_system {
+            return Err(AppError::Forbidden(format!(
+                "account email is bound to '{existing_source}' authentication and cannot be taken over via '{source_system}'"
+            )));
+        }
+        if !existing_active {
+            return Err(AppError::Forbidden("user account is deactivated".into()));
+        }
+
+        if source_system == "ldap" {
             sqlx::query("UPDATE user_authorities SET active = FALSE WHERE user_id = $1")
                 .bind(existing_id)
                 .execute(db)
@@ -847,10 +925,9 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> AppResult<
             .await;
     }
     let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("m9_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
-    );
+    if let Ok(hv) = HeaderValue::from_str(&build_auth_cookie(&state, SESSION_COOKIE_NAME, "", 0)) {
+        resp_headers.insert(header::SET_COOKIE, hv);
+    }
     Ok((
         StatusCode::OK,
         resp_headers,
@@ -946,36 +1023,55 @@ async fn apply_token_password(
         ));
     }
     let token_hash = sha256_hex(token);
-    let row = sqlx::query(
-        "SELECT id, user_id FROM password_resets
-         WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > NOW()",
+    let mut tx = state.db.begin().await?;
+
+    // Atomically claim the single-use token (eliminates TOCTOU replay window)
+    let user_id: i64 = sqlx::query_scalar(
+        "UPDATE password_resets
+         SET used_at = NOW()
+         WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > NOW()
+         RETURNING user_id",
     )
     .bind(&token_hash)
     .bind(expected_type)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::BadRequest("invalid or expired token".into()))?;
 
-    let rec_id: i64 = row.try_get("id")?;
-    let user_id: i64 = row.try_get("user_id")?;
     let pw_hash = hash_password(new_password)?;
+    let updated = if expected_type == "activate" {
+        sqlx::query(
+            "UPDATE users SET password_hash = $1, is_active = TRUE, updated_at = NOW()
+             WHERE id = $2 AND source_system = 'local' AND deleted_at IS NULL",
+        )
+        .bind(&pw_hash)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+    } else {
+        // Password reset must NOT reactivate an admin-deactivated account
+        sqlx::query(
+            "UPDATE users SET password_hash = $1, updated_at = NOW()
+             WHERE id = $2 AND source_system = 'local' AND is_active = TRUE AND deleted_at IS NULL",
+        )
+        .bind(&pw_hash)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+    };
 
-    sqlx::query(
-        "UPDATE users SET password_hash = $1, is_active = TRUE, updated_at = NOW() WHERE id = $2",
-    )
-    .bind(&pw_hash)
-    .bind(user_id)
-    .execute(&state.db)
-    .await?;
-    sqlx::query("UPDATE password_resets SET used_at = NOW() WHERE id = $1")
-        .bind(rec_id)
-        .execute(&state.db)
-        .await?;
+    if updated.rows_affected() == 0 {
+        return Err(AppError::Forbidden(
+            "account is not eligible for password reset".into(),
+        ));
+    }
+
     sqlx::query("UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL")
         .bind(user_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
 
+    tx.commit().await?;
     Ok(Json(json!({ "updated": true })))
 }
 
@@ -1201,6 +1297,43 @@ mod tests {
             "m9-superadmins",
         );
         assert_eq!(super_auth, Some(Authority::SuperAdmin));
+    }
+
+    #[test]
+    fn oauth_url_validation_and_email_verified_guard_work() {
+        assert!(validate_external_http_url(
+            "https://accounts.google.com/o/oauth2/v2/auth"
+        ));
+        assert!(validate_external_http_url("http://localhost:8080/auth"));
+        assert!(!validate_external_http_url("javascript:alert(1)"));
+        assert!(!validate_external_http_url("http://evil.example.com/phish"));
+
+        // Unverified email claim must be rejected
+        let payload_unverified = URL_SAFE_NO_PAD
+            .encode(r#"{"email":"super.admin@m9sweeper.io","email_verified":false}"#.as_bytes());
+        let tok_unverified = json!({ "id_token": format!("hdr.{payload_unverified}.sig") });
+        assert_eq!(extract_email_from_oauth_tokens(&tok_unverified), None);
+
+        // Verified email claim succeeds
+        let payload_verified = URL_SAFE_NO_PAD
+            .encode(r#"{"email":"alice@company.com","email_verified":true}"#.as_bytes());
+        let tok_verified = json!({ "id_token": format!("hdr.{payload_verified}.sig") });
+        assert_eq!(
+            extract_email_from_oauth_tokens(&tok_verified).as_deref(),
+            Some("alice@company.com")
+        );
+    }
+
+    #[test]
+    fn login_rate_limiter_blocks_after_ten_failures_and_clears_on_success() {
+        let limiter = crate::state::LoginRateLimiter::default();
+        for _ in 0..10 {
+            assert!(limiter.check_allowed("victim@m9.local"));
+            limiter.record_failure("victim@m9.local");
+        }
+        assert!(!limiter.check_allowed("VICTIM@m9.local"));
+        limiter.clear("victim@m9.local");
+        assert!(limiter.check_allowed("victim@m9.local"));
     }
 
     #[test]

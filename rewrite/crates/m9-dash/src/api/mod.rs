@@ -1,13 +1,20 @@
 use axum::{
     Json, Router,
     extract::State,
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
     routing::get,
 };
 use serde::Serialize;
 
-use crate::{config::ServerMode, error::AppResult, metrics, state::AppState, static_assets};
+use crate::{
+    config::ServerMode,
+    crypto::{constant_time_eq_hex, sha256_hex},
+    error::{AppError, AppResult},
+    metrics,
+    state::AppState,
+    static_assets,
+};
 
 pub mod auth_routes;
 pub mod cluster_routes;
@@ -66,7 +73,28 @@ async fn info() -> Json<InfoResponse> {
     })
 }
 
-async fn process_metrics(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+fn verify_metrics_token(state: &AppState, headers: &HeaderMap) -> AppResult<()> {
+    let Some(expected) = state.config.metrics_token.as_deref() else {
+        return Ok(());
+    };
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if provided.is_empty() || !constant_time_eq_hex(&sha256_hex(provided), &sha256_hex(expected)) {
+        return Err(AppError::Unauthorized(
+            "invalid metrics bearer token".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn process_metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<impl IntoResponse> {
+    verify_metrics_token(&state, &headers)?;
     let text = metrics::render_process_metrics(&state.db).await?;
     Ok((
         [(
@@ -77,7 +105,11 @@ async fn process_metrics(State(state): State<AppState>) -> AppResult<impl IntoRe
     ))
 }
 
-async fn env_metrics(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+async fn env_metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<impl IntoResponse> {
+    verify_metrics_token(&state, &headers)?;
     if let Ok(guard) = state.metrics_cache.lock()
         && let Some((ts, cached)) = guard.as_ref()
         && ts.elapsed() < std::time::Duration::from_secs(30)

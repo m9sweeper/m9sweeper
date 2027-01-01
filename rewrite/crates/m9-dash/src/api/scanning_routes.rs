@@ -771,6 +771,7 @@ async fn create_exception(
     user: AuthUser,
     Json(body): Json<ExceptionCreateReq>,
 ) -> AppResult<Json<Value>> {
+    user.require_human()?;
     let effective_status = if user.is_admin_or_above() {
         body.status
     } else {
@@ -892,6 +893,7 @@ async fn create_comment(
     user: AuthUser,
     Json(body): Json<CommentReq>,
 ) -> AppResult<Json<Value>> {
+    user.require_human()?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO comments (exception_id, user_id, content) VALUES ($1, $2, $3) RETURNING id",
     )
@@ -908,6 +910,7 @@ async fn delete_comment(
     user: AuthUser,
     Path(comment_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
+    user.require_human()?;
     let owner_id: i64 =
         sqlx::query_scalar("SELECT user_id FROM comments WHERE id = $1 AND deleted_at IS NULL")
             .bind(comment_id)

@@ -20,21 +20,29 @@ pub async fn security_middleware(req: Request, next: Next) -> Response {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|c| c.contains(SESSION_COOKIE_NAME));
         if has_session_cookie
-            && let (Some(origin), Some(host)) = (
-                req.headers()
-                    .get(header::ORIGIN)
-                    .and_then(|v| v.to_str().ok()),
-                req.headers()
-                    .get(header::HOST)
-                    .and_then(|v| v.to_str().ok()),
-            )
-            && !origin_matches_host(origin, host)
+            && let Some(host) = req
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
         {
-            return (
-                StatusCode::FORBIDDEN,
-                "CSRF check failed: cross-origin cookie mutation rejected",
-            )
-                .into_response();
+            let source_origin = req
+                .headers()
+                .get(header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .or_else(|| {
+                    req.headers()
+                        .get(header::REFERER)
+                        .and_then(|v| v.to_str().ok())
+                });
+            if let Some(origin) = source_origin
+                && !origin_matches_host(origin, host)
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "CSRF check failed: cross-origin cookie mutation rejected",
+                )
+                    .into_response();
+            }
         }
     }
 
