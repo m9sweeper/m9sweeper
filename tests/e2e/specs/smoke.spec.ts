@@ -11,7 +11,9 @@ test.describe('m9sweeper v2 End-to-End Suite', () => {
 		await page.goto('/docs/');
 		await expect(page.getByText('m9sweeper v2 Docs')).toBeVisible();
 		await page.getByPlaceholder('Search docs...').fill('Kubesec');
-		await expect(page.getByText('Native Rust Kubesec Scoring')).toBeVisible();
+		await expect(page.locator('#search-results').getByText('Native Rust Kubesec Scoring')).toBeVisible();
+		await page.locator('aside').getByRole('link', { name: 'Native Rust Kubesec Scoring', exact: true }).click();
+		await expect(page.locator('h1')).toHaveText('Native Rust Kubesec Scoring');
 	});
 
 	test('login, cluster workspace tabs, native Kubesec, and org admin', async ({ page }) => {
