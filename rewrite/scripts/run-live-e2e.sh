@@ -37,5 +37,15 @@ for i in $(seq 1 30); do
 done
 
 echo "=== 4. Running full Playwright E2E suite in Chromium ==="
+if [[ -z "${OLLAMA_URL:-}" ]]; then
+  WIN_HOST=$(ip route show default | awk '{print $3}' || true)
+  if curl -fsS --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+    export OLLAMA_URL="http://127.0.0.1:11434"
+  elif [[ -n "$WIN_HOST" ]] && curl -fsS --max-time 2 "http://${WIN_HOST}:11434/api/tags" >/dev/null 2>&1; then
+    export OLLAMA_URL="http://${WIN_HOST}:11434"
+  fi
+fi
+export OLLAMA_MODEL="${OLLAMA_MODEL:-qwen3.5:4b}"
+echo "Detected OLLAMA_URL=${OLLAMA_URL:-none} (model=${OLLAMA_MODEL})"
 cd /mnt/c/Users/jacob/projects/m9sweeper/rewrite/tests/e2e
 M9_BASE_URL=http://127.0.0.1:3000 npx playwright test --reporter=list

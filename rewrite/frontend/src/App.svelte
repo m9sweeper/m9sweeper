@@ -4,7 +4,9 @@
 	import { auth } from './lib/stores/auth.svelte';
 	import { router } from './lib/router.svelte';
 	import ToastHost from './lib/components/ToastHost.svelte';
+	import CopilotDrawer from './lib/components/CopilotDrawer.svelte';
 	import Icon, { type IconName } from './lib/components/Icon.svelte';
+	import { copilot } from './lib/stores/copilot.svelte';
 	import LoginPage from './pages/LoginPage.svelte';
 	import PublicAuthFlowPage from './pages/PublicAuthFlowPage.svelte';
 	import DashboardPage from './pages/DashboardPage.svelte';
@@ -82,6 +84,43 @@
 		router.navigate(path);
 	}
 
+	$effect(() => {
+		const path = router.path;
+		if (clusterMatch) {
+			const cName = clusters.find((c) => c.id === clusterMatch.id)?.name ?? `Cluster #${clusterMatch.id}`;
+			copilot.setContext({
+				path,
+				clusterId: clusterMatch.id,
+				clusterSection: clusterMatch.section,
+				orgSection: null,
+				label: `${cName} · ${clusterMatch.section}`
+			});
+		} else if (orgSection) {
+			copilot.setContext({
+				path,
+				clusterId: null,
+				clusterSection: null,
+				orgSection,
+				label: `Org · ${orgSection}`
+			});
+		} else {
+			copilot.setContext({
+				path,
+				clusterId: clusters[0]?.id ?? 1,
+				clusterSection: null,
+				orgSection: null,
+				label: 'Dashboard'
+			});
+		}
+	});
+
+	function handleGlobalKeydown(e: KeyboardEvent) {
+		if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'i') {
+			e.preventDefault();
+			copilot.toggleOpen();
+		}
+	}
+
 	onMount(async () => {
 		document.documentElement.setAttribute('data-theme', theme);
 		await auth.bootstrap();
@@ -102,6 +141,7 @@
 	});
 </script>
 
+<svelte:window onkeydown={handleGlobalKeydown} />
 <ToastHost />
 
 {#if !auth.initialized}
@@ -248,6 +288,17 @@
 				<div class="flex items-center gap-2">
 					<button
 						type="button"
+						class="btn btn-sm gap-1.5 {copilot.open ? 'btn-primary' : 'btn-outline btn-primary'}"
+						data-testid="copilot-toggle-btn"
+						title="Toggle AI Security Copilot (Ctrl+Shift+I)"
+						onclick={() => copilot.toggleOpen()}
+					>
+						<Icon name="sparkle" class="w-4 h-4" />
+						<span class="hidden sm:inline">AI Copilot</span>
+					</button>
+
+					<button
+						type="button"
 						class="btn btn-ghost btn-sm btn-square"
 						data-testid="theme-toggle"
 						title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
@@ -312,5 +363,8 @@
 				{/if}
 			</main>
 		</div>
+
+		<!-- Right-Docked In-Browser AI Security Copilot -->
+		<CopilotDrawer />
 	</div>
 {/if}

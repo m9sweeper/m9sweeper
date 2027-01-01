@@ -2,6 +2,7 @@
 	import { api } from '../lib/api/client';
 	import { router } from '../lib/router.svelte';
 	import { toast } from '../lib/stores/toast.svelte';
+	import { copilot } from '../lib/stores/copilot.svelte';
 	import RoleGate from '../lib/components/RoleGate.svelte';
 	import SeverityBadge from '../lib/components/SeverityBadge.svelte';
 	import SvgChart from '../lib/components/SvgChart.svelte';
@@ -247,6 +248,12 @@ spec:
 
 	$effect(() => {
 		void loadTab(clusterId, section);
+	});
+
+	$effect(() => {
+		const onRefresh = () => void loadTab(clusterId, section);
+		window.addEventListener('m9:refresh', onRefresh);
+		return () => window.removeEventListener('m9:refresh', onRefresh);
 	});
 
 	async function refreshHealthProbes() {
@@ -507,15 +514,28 @@ spec:
 						<h2 class="font-bold text-lg">Live Component Health Probes</h2>
 						<p class="text-xs opacity-65">Real-time connectivity & readiness across Kubernetes API, Admission Webhook TLS, Trawler, Gatekeeper, Falco, and Benchmarks</p>
 					</div>
-					<button
-						type="button"
-						class="btn btn-outline btn-xs gap-1.5"
-						data-testid="refresh-probes-btn"
-						disabled={probesLoading}
-						onclick={refreshHealthProbes}
-					>
-						<Icon name="refresh" class="w-3.5 h-3.5" /> {probesLoading ? 'Probing...' : 'Refresh Probes'}
-					</button>
+					<div class="flex items-center gap-1.5">
+						<button
+							type="button"
+							class="btn btn-outline btn-primary btn-xs gap-1"
+							onclick={() =>
+								copilot.openWithPrompt(
+									`Analyze live health probes for cluster #${clusterId} and propose a remediation plan for any gaps.`,
+									true
+								)}
+						>
+							<Icon name="sparkle" class="w-3.5 h-3.5" /> Ask AI
+						</button>
+						<button
+							type="button"
+							class="btn btn-outline btn-xs gap-1.5"
+							data-testid="refresh-probes-btn"
+							disabled={probesLoading}
+							onclick={refreshHealthProbes}
+						>
+							<Icon name="refresh" class="w-3.5 h-3.5" /> {probesLoading ? 'Probing...' : 'Refresh Probes'}
+						</button>
+					</div>
 				</div>
 
 				{#if healthProbes}
@@ -1162,11 +1182,27 @@ spec:
 		<div class="space-y-3 text-xs">
 			<div class="flex flex-wrap items-center justify-between gap-2">
 				<div class="font-mono font-semibold">{selectedImageDetail.url}/{selectedImageDetail.name}:{selectedImageDetail.tag}</div>
-				{#if selectedScanResultId}
-					<a href={`/api/images/scan/issues/${selectedScanResultId}/download`} class="btn btn-outline btn-xs gap-1">
-						<Icon name="download" class="w-3 h-3" /> Export CVEs CSV
-					</a>
-				{/if}
+				<div class="flex items-center gap-1.5">
+					<button
+						type="button"
+						class="btn btn-outline btn-primary btn-xs gap-1"
+						onclick={() => {
+							const ref = `${selectedImageDetail?.url}/${selectedImageDetail?.name}:${selectedImageDetail?.tag}`;
+							selectedImageDetail = null;
+							copilot.openWithPrompt(
+								`Analyze CVEs for image ${ref} in cluster #${clusterId} and propose a remediation or exception plan.`,
+								true
+							);
+						}}
+					>
+						<Icon name="sparkle" class="w-3 h-3" /> Ask AI
+					</button>
+					{#if selectedScanResultId}
+						<a href={`/api/images/scan/issues/${selectedScanResultId}/download`} class="btn btn-outline btn-xs gap-1">
+							<Icon name="download" class="w-3 h-3" /> Export CVEs CSV
+						</a>
+					{/if}
+				</div>
 			</div>
 			<div class="flex gap-2">
 				<SeverityBadge severity="CRITICAL" count={Number(selectedImageDetail.criticalIssues ?? 0)} />

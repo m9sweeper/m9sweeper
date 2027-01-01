@@ -29,7 +29,9 @@
 		| 'refresh'
 		| 'check'
 		| 'info'
-		| 'user';
+		| 'user'
+		| 'sparkle'
+		| 'panel-right';
 
 	interface Props {
 		name: IconName;
@@ -68,7 +70,9 @@
 		refresh: 'M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15',
 		check: 'M20 6L9 17l-5-5',
 		info: 'M12 22a10 10 0 100-20 10 10 0 000 20zm0-14v.01M12 12v4',
-		user: 'M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2m8-10a4 4 0 100-8 4 4 0 000 8z'
+		user: 'M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2m8-10a4 4 0 100-8 4 4 0 000 8z',
+		sparkle: 'M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z',
+		'panel-right': 'M3 5a2 2 0 012-2h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V5zm12-2v18'
 	};
 </script>
 
