@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use m9_shared::{
     image_ref::ImageRef,
+    sbom::parse_cyclonedx_json,
     sigv4::{SigV4Input, sign_request},
     trivy::{ParsedTrivyImageScan, parse_trivy_image_json},
 };
@@ -168,6 +169,52 @@ async fn run_trivy_image_scan(
     parse_trivy_image_json(&stdout)
 }
 
+/// Captures a CycloneDX SBOM JSON document via `trivy image --format cyclonedx`
+/// reusing the cached image layers & DB populated during the CVE scan.
+async fn run_trivy_sbom_scan(
+    image_ref: &str,
+    extra_env: &HashMap<String, String>,
+) -> Option<Value> {
+    let cache_dir = std::env::var("TRIVY_CACHE_DIR")
+        .or_else(|_| std::env::var("M9_TRIVY_CACHE_DIR"))
+        .unwrap_or_else(|_| "/tmp/trivy-cache".to_string());
+    let _ = std::fs::create_dir_all(&cache_dir);
+
+    let mut cmd = Command::new("trivy");
+    cmd.current_dir(&cache_dir)
+        .env("TMPDIR", &cache_dir)
+        .env("HOME", &cache_dir);
+    cmd.args([
+        "image",
+        "--quiet",
+        "--timeout",
+        "15m",
+        "--format",
+        "cyclonedx",
+        "--cache-dir",
+        &cache_dir,
+        "--skip-db-update",
+        image_ref,
+    ]);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let output = cmd.output().await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed = parse_cyclonedx_json(&stdout).ok()?;
+    let raw_sbom: Value = serde_json::from_str(&stdout).unwrap_or_else(|_| json!({}));
+    Some(json!({
+        "format": "cyclonedx",
+        "specVersion": parsed.spec_version,
+        "components": parsed.components,
+        "rawSbom": raw_sbom,
+    }))
+}
+
 async fn run_listen_mode(
     http: &reqwest::Client,
     dash_url: &str,
@@ -234,6 +281,11 @@ async fn run_listen_mode(
         });
 
         let scan_res = run_trivy_image_scan(&image_ref, &HashMap::new()).await;
+        let sbom_payload = if scan_res.is_ok() {
+            run_trivy_sbom_scan(&image_ref, &HashMap::new()).await
+        } else {
+            None
+        };
         hb_handle.abort();
 
         match scan_res {
@@ -267,6 +319,7 @@ async fn run_listen_mode(
                         "negligibleIssues": parsed.negligible_count,
                         "summary": format!("{} total vulnerabilities", parsed.issues.len()),
                         "issues": issues_json,
+                        "sbom": sbom_payload,
                     }))
                     .send()
                     .await;

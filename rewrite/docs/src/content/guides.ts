@@ -11,16 +11,16 @@ export const DOC_GUIDES: DocGuide[] = [
 		id: 'overview',
 		category: 'Overview',
 		title: 'm9sweeper v2 Overview',
-		summary: 'Zero-bloat Kubernetes security platform in Rust + Pure Svelte 5 + DaisyUI v5 for K8s 1.34–1.38.',
-		body: `m9sweeper v2 unifies Trivy image scanning, native Rustls HTTPS Validating Admission Webhooks (AdmissionReview v1), OPA Gatekeeper v3 (Rego v1), native pure-Rust Kubesec scoring, Falco runtime IDS (with optional bulkhead isolation), kube-bench CIS benchmarks, trivy-k8s Cluster Pentesting, Multi-Cluster Drift & SARIF 2.1.0 reporting, 6-component Live Health Probes, and a 100% in-browser Human-in-the-Loop AI Security Copilot (WebLLM Qwen3.5 4B/9B, OpenRouter Free, Ollama, Gemini, Anthropic, OpenAI) into a single low-memory Rust control plane (m9-dash, ~18.3 MB distroless image) and tri-mode scanner (m9-trawler).
+		summary: 'Zero-bloat Kubernetes security platform in Rust + Pure Svelte 5 + DaisyUI v5 for K8s 1.31–1.38.',
+		body: `m9sweeper v2 unifies Trivy image scanning with CycloneDX SBOM inventory & cross-cluster package search, Kubernetes RBAC & Pod Security Admission (PSA) posture auditing, native Rustls HTTPS Validating Admission Webhooks (AdmissionReview v1), OPA Gatekeeper v3 (Rego v1), native pure-Rust Kubesec scoring, Falco runtime IDS (with optional bulkhead isolation), kube-bench CIS benchmarks, trivy-k8s Cluster Pentesting, Multi-Cluster Drift & SARIF 2.1.0 reporting, 6-component Live Health Probes, and a 100% in-browser Human-in-the-Loop AI Security Copilot (WebLLM Qwen3.5 4B/9B, OpenRouter Free, Ollama, Gemini, Anthropic, OpenAI) into a single low-memory Rust control plane (m9-dash, ~18.3 MB distroless image) and tri-mode scanner (m9-trawler).
 
-All workloads run under Kubernetes Pod Security Standards "restricted" (runAsNonRoot, readOnlyRootFilesystem, seccompProfile: RuntimeDefault, capabilities drop ALL) with zero runtime npm dependencies and audited pure-Rust cryptography (zero OpenSSL).`
+All workloads run under Kubernetes Pod Security Standards "restricted" (runAsNonRoot, readOnlyRootFilesystem, seccompProfile: RuntimeDefault, capabilities drop ALL) across the last 8 Kubernetes releases (1.31–1.38) with zero runtime npm dependencies and audited pure-Rust cryptography (zero OpenSSL).`
 	},
 	{
 		id: 'easy-install',
 		category: 'Getting Started',
 		title: 'Easy Install (Helm 3)',
-		summary: 'Install m9sweeper v2 on Kubernetes 1.34–1.38 in one Helm command.',
+		summary: 'Install m9sweeper v2 on Kubernetes 1.31–1.38 in one Helm command.',
 		body: `Create a PSS-restricted namespace and install with bundled PostgreSQL 19, native HTTPS Validating Webhook, Falco Bulkhead, and scheduled trivy-k8s pentesting:
 
 kubectl create namespace m9sweeper-system
@@ -33,7 +33,7 @@ helm upgrade --install m9sweeper ./charts/m9sweeper -n m9sweeper-system \\
   --set dash.falco.bulkhead=true \\
   --set trivyK8s.enabled=true
 
-The initContainer automatically runs "m9-dash cli bootstrap" to apply all 46 tables + 0002_query_indexes.sql, seed the default SuperAdmin, default cluster, registries, and Trawler API key.`
+The initContainer automatically runs "m9-dash cli bootstrap" to apply all 49 tables + 0002_query_indexes.sql + 0003_sbom_and_posture.sql, seed the default SuperAdmin, default cluster, registries, and Trawler API key.`
 	},
 	{
 		id: 'advanced-install',
@@ -54,15 +54,29 @@ Falco Bulkhead Isolation:
 	{
 		id: 'image-scanning',
 		category: 'Image Scanning',
-		title: 'Automated Trivy Image Scanning',
-		summary: 'PostgreSQL SKIP LOCKED job queue, persistent Trivy DB TTL cache, bulk Scan All, and CVE CSV export.',
+		title: 'Automated Trivy Image Scanning & CycloneDX SBOMs',
+		summary: 'PostgreSQL SKIP LOCKED job queue, persistent Trivy DB TTL cache, bulk Scan All, CycloneDX SBOM capture, "Where is Package X Running?" search, and CVE CSV export.',
 		body: `m9-dash enqueues image scan jobs into PostgreSQL scan_jobs (eliminating RabbitMQ). m9-trawler listen claims jobs atomically with FOR UPDATE SKIP LOCKED, sends 30s lease heartbeats, and skips redundant Trivy DB downloads within M9_TRIVY_DB_TTL_HOURS.
 
-Inside PSS-restricted pods (readOnlyRootFilesystem: true), m9-trawler executes Trivy with current_dir, TMPDIR, and HOME directed to the writable /tmp/trivy-cache emptyDir.
+Inside PSS-restricted pods (readOnlyRootFilesystem: true), m9-trawler executes Trivy with current_dir, TMPDIR, and HOME directed to the writable /tmp/trivy-cache emptyDir, capturing both vulnerability reports and a full CycloneDX SBOM ("trivy image --format cyclonedx") stored in image_sboms and indexed in image_sbom_components.
 
 In the Cluster → Images tab:
+• Search across all clusters for affected libraries ("Where is Package X Running?", e.g. openssl < 3.0.15) via GET /api/sbom/search?package=openssl&ltVersion=3.0.15 — returning matching clusters, images, installed versions, PURLs, licenses, and affected running pods.
+• Export per-image CycloneDX SBOM JSON via GET /api/clusters/{clusterId}/images/{imageId}/sbom?download=1 (application/vnd.cyclonedx+json) from either the Images table badge or the Image Inspect modal.
 • Queue single images (+ Queue Scan), rescan individual images, or trigger bulk "Scan All" (POST /api/clusters/{clusterId}/images/scan-all).
 • Click "Inspect" on any image to view individual persisted CVEs (image_scan_results_issues) with package, installed version, fixed version, and one-click Export CVEs CSV (/api/images/scan/issues/{id}/download).`
+	},
+	{
+		id: 'rbac-psa-posture',
+		category: 'Security Tools',
+		title: 'Kubernetes RBAC & Pod Security Admission (PSA) Posture Audit',
+		summary: 'Automatic detection of cluster-admin / wildcard * ClusterRoleBindings and namespaces missing pod-security.kubernetes.io/enforce=restricted.',
+		body: `During every "m9-dash cli cluster:sync" cycle (and the scheduled background sync), m9-dash audits the cluster's live Kubernetes RBAC and Pod Security Admission configuration:
+
+• Pod Security Admission (PSA): Inspects all non-system namespaces and flags any namespace missing "pod-security.kubernetes.io/enforce=restricted" (HIGH if unlabeled or privileged, MEDIUM if baseline) with an exact "kubectl label namespace ..." remediation command.
+• RBAC Least-Privilege Audit: Scans ClusterRoles for wildcard "*" verbs on "*" resources (HIGH) and ClusterRoleBindings granting "cluster-admin" (CRITICAL) or binding wildcard ClusterRoles (HIGH) to non-system subjects, surfacing the bound subjects directly in the finding.
+
+Findings are persisted in cluster_posture_findings (indexed by cluster_id, category, severity), served via GET /api/clusters/{clusterId}/posture-audit, displayed in the Cluster → Summary tab, and accessible to the AI Security Copilot via the get_posture_audit read tool.`
 	},
 	{
 		id: 'cicd-pipelines',
@@ -237,7 +251,7 @@ Key Environment Variables:
 • M9_ENCRYPTION_KEY, M9SWEEPER_API_KEY, SMTP_{HOST,PORT,USERNAME,PASSWORD,FROM}, SENDGRID_API_KEY
 
 Database Migrations:
-• 0001_initial_schema.sql (46 tables) + 0002_query_indexes.sql (15 hot-path indexes validated via live PostgreSQL 19 EXPLAIN tests so all 25 core queries hit indexes).`
+• 0001_initial_schema.sql (46 tables) + 0002_query_indexes.sql (15 hot-path indexes) + 0003_sbom_and_posture.sql (image_sboms, image_sbom_components, cluster_posture_findings + 4 indexes), validated via live PostgreSQL 19 EXPLAIN tests so all 28 core queries hit indexes.`
 	},
 	{
 		id: 'trawler-params',
@@ -279,26 +293,30 @@ Environment Variables (both Helm M9_* and legacy M9SWEEPER_* names supported):
 • All provider settings and API keys are persisted in browser localStorage and never sent to m9-dash.
 
 Human-in-the-Loop (HITL) Safety Model:
-• Tier 1 Read-Only Tools (health probes, worst images, CVEs, Falco events, Gatekeeper status, drift diffs, Kubesec scoring) run automatically during analysis with a collapsible tool trace.
+• Tier 1 Read-Only Tools (health probes, worst images, CVEs, CycloneDX SBOM search via search_sbom_package, RBAC & PSA posture audit via get_posture_audit, Falco events, Gatekeeper status, drift diffs, Kubesec scoring) run automatically during analysis with a collapsible tool trace.
 • Tier 2 Mutating Actions (image scans, admission webhook toggle, Gatekeeper constraints, Falco rules, policies, exceptions) NEVER auto-execute — the copilot builds a schema-validated Action Plan card with risk level, per-step checkboxes, JSON payload preview, and RBAC pre-flight checks. Only checked, authorized steps execute when you click "Approve & Execute", recorded under your identity in audit_logs.`
 	},
 	{
 		id: 'testing-matrix',
 		category: 'Contributing',
-		title: 'Local WSL2 & Kubernetes 1.34–1.38 Test Matrix',
-		summary: 'Automated Rust unit, PostgreSQL 19 EXPLAIN index, Playwright E2E, Helm kubeconform, and live k3d full-cluster verification.',
+		title: 'Local WSL2 & Kubernetes 1.31–1.38 (8-Version) Test Matrix',
+		summary: 'Automated Rust unit, PostgreSQL 19 EXPLAIN index, Playwright E2E, Helm kubeconform (1.31–1.38), and live k3d full-cluster verification.',
 		body: `1. Standalone Live Stack (Docker Compose Postgres 19 + Mailpit + OpenLDAP + Chromium):
    bash rewrite/scripts/run-live-e2e.sh
-   Runs the 25-query PostgreSQL 19 EXPLAIN index verification test + 18 Playwright E2E tests.
+   Runs the 28-query PostgreSQL 19 EXPLAIN index verification test + 21 Playwright E2E tests (including CycloneDX SBOM search/export, RBAC/PSA posture audit, and AI Copilot HITL).
 
-2. Live Multi-Version Kubernetes Cluster Matrix (k3d / rancher/k3s 1.34–1.37+):
-   VERSIONS=1.34,1.35,1.36,1.37 bash rewrite/scripts/run-k3s-e2e-matrix.sh
+2. 8-Version Kubernetes Schema & Helm Matrix (K8s 1.31–1.38):
+   TIERS=unit VERSIONS=1.31,1.32,1.33,1.34,1.35,1.36,1.37,1.38 bash rewrite/tests/k8s-matrix/run-matrix.sh
+   Runs helm lint --strict and kubeconform -strict across all 8 latest Kubernetes releases (1.31.0 through 1.38.0).
+
+3. Live Multi-Version Kubernetes Cluster Matrix (k3d / rancher/k3s 1.31–1.38):
+   VERSIONS=1.31,1.32,1.33,1.34,1.35,1.36,1.37,1.38 bash rewrite/scripts/run-k3s-e2e-matrix.sh
    For each Kubernetes version, creates a fresh PSS-restricted cluster, deploys the Helm chart, and verifies:
-   • Live in-cluster cluster:sync
+   • Live in-cluster cluster:sync with live RBAC (cluster-admin / wildcard *) & PSA restricted posture audit findings
    • Real kube-apiserver ValidatingWebhookConfiguration over native Rustls HTTPS blocking kubectl run
-   • Real in-cluster m9-trawler Trivy scan of alpine:3.21
+   • Real in-cluster m9-trawler Trivy CVE + CycloneDX SBOM scan of alpine:3.21 and live /api/sbom/search verification
    • Real Falco Bulkhead isolation (404 on /api/clusters) & ?key= event ingestion
    • Real OPA Gatekeeper Helm install, CRD discovery, Rego v1 ConstraintTemplate deploy, and Constraint CRUD
-   • Full 18-test Playwright Chromium E2E suite against the live in-cluster service`
+   • Full Playwright Chromium E2E suite against the live in-cluster service`
 	}
 ];

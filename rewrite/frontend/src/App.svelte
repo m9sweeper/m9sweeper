@@ -237,7 +237,7 @@
 			</div>
 
 			<div class="p-3 border-t border-base-300/80 text-xs opacity-60 flex items-center justify-between">
-				<span>K8s 1.34–1.38</span>
+				<span>K8s 1.31–1.38</span>
 				<button type="button" class="link" onclick={() => go('/private/about')}>About</button>
 			</div>
 		</aside>

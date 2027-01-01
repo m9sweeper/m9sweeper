@@ -4,6 +4,7 @@
 //! `DATABASE_URL=postgres://m9sweeper:m9sweeper_dev_password@127.0.0.1:5432/m9sweeper cargo test --workspace -- --ignored`
 
 const MIGRATION_0002: &str = include_str!("../migrations/0002_query_indexes.sql");
+const MIGRATION_0003: &str = include_str!("../migrations/0003_sbom_and_posture.sql");
 
 #[tokio::test]
 #[ignore = "requires live PostgreSQL 19 instance (DATABASE_URL)"]
@@ -37,6 +38,10 @@ async fn live_postgres_schema_and_skip_locked_queue() {
         .execute(&pool)
         .await
         .expect("apply 0002_query_indexes.sql");
+    sqlx::raw_sql(MIGRATION_0003)
+        .execute(&pool)
+        .await
+        .expect("apply 0003_sbom_and_posture.sql");
 
     // Validate every hot-path query uses an Index Scan / Index Only Scan / Bitmap Index Scan
     let mut tx = pool.begin().await.expect("begin tx");
@@ -145,6 +150,18 @@ async fn live_postgres_schema_and_skip_locked_queue() {
         (
             "pod_images_by_image_id",
             "EXPLAIN SELECT pod_id FROM pod_images WHERE image_id = 1",
+        ),
+        (
+            "sbom_components_by_name",
+            "EXPLAIN SELECT image_id, name, version FROM image_sbom_components WHERE LOWER(name) = LOWER('openssl')",
+        ),
+        (
+            "sbom_by_image_id",
+            "EXPLAIN SELECT id, raw_sbom FROM image_sboms WHERE image_id = 1",
+        ),
+        (
+            "posture_findings_by_cluster",
+            "EXPLAIN SELECT id, category, severity FROM cluster_posture_findings WHERE cluster_id = 1 AND category = 'rbac'",
         ),
     ];
 

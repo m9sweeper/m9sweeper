@@ -123,6 +123,28 @@ spec:
 	let pentestManifest = $state<Record<string, string> | null>(null);
 	let healthProbes = $state<Record<string, any> | null>(null);
 	let probesLoading = $state(false);
+	let postureAudit = $state<{
+		summary: {
+			total: number;
+			rbacCount: number;
+			psaCount: number;
+			criticalCount: number;
+			highCount: number;
+			mediumCount: number;
+			lowCount: number;
+		};
+		findings: Array<Record<string, unknown>>;
+	} | null>(null);
+
+	// SBOM Package Search ("Where is package X running?")
+	let sbomPackageQuery = $state('');
+	let sbomLtVersion = $state('');
+	let sbomRunningOnly = $state(false);
+	let sbomSearching = $state(false);
+	let sbomResults = $state<{
+		totalMatches: number;
+		matches: Array<Record<string, unknown>>;
+	} | null>(null);
 
 	// Filters & Modals
 	let imageSearch = $state('');
@@ -187,14 +209,29 @@ spec:
 				images = await api.get<Array<Record<string, unknown>>>(`/api/clusters/${cid}/images`);
 			}
 			if (sec === 'summary') {
-				const [ev, ps] = await Promise.all([
+				const [ev, ps, pa] = await Promise.all([
 					api.get<Array<Record<string, unknown>>>(`/api/clusters/${cid}/events`),
 					api.get<{ compliant: number; nonCompliant: number; total: number; compliancePercentage: number }>(
 						`/api/k8s-pods/summary?clusterId=${cid}`
-					)
+					),
+					api
+						.get<{
+							summary: {
+								total: number;
+								rbacCount: number;
+								psaCount: number;
+								criticalCount: number;
+								highCount: number;
+								mediumCount: number;
+								lowCount: number;
+							};
+							findings: Array<Record<string, unknown>>;
+						}>(`/api/clusters/${cid}/posture-audit`)
+						.catch(() => null)
 				]);
 				events = ev;
 				podsSummary = ps;
+				postureAudit = pa;
 			} else if (sec === 'info') {
 				probesLoading = true;
 				healthProbes = await api
@@ -313,6 +350,29 @@ spec:
 		}
 	}
 
+	async function runSbomSearch(e?: Event) {
+		e?.preventDefault();
+		const pkg = sbomPackageQuery.trim();
+		if (!pkg) {
+			toast.push('error', 'Enter a package name (e.g. openssl)');
+			return;
+		}
+		sbomSearching = true;
+		try {
+			const params = new URLSearchParams({ package: pkg });
+			if (sbomLtVersion.trim()) params.set('ltVersion', sbomLtVersion.trim());
+			if (sbomRunningOnly) params.set('runningOnly', 'true');
+			sbomResults = await api.get<{
+				totalMatches: number;
+				matches: Array<Record<string, unknown>>;
+			}>(`/api/sbom/search?${params.toString()}`);
+		} catch (err) {
+			toast.push('error', err instanceof Error ? err.message : 'SBOM package search failed');
+		} finally {
+			sbomSearching = false;
+		}
+	}
+
 	async function openImageDetail(imageId: number) {
 		selectedImageIssues = [];
 		selectedScanResultId = null;
@@ -428,7 +488,7 @@ spec:
 						{cluster?.isEnforcementEnabled ? 'Webhook Enforcing' : 'Monitor Mode'}
 					</span>
 				</div>
-				<p class="text-xs opacity-60">Cluster #{clusterId} · Kubernetes 1.34–1.38 Workspace</p>
+				<p class="text-xs opacity-60">Cluster #{clusterId} · Kubernetes 1.31–1.38 Workspace</p>
 			</div>
 		</div>
 		<button type="button" class="btn btn-ghost btn-xs" onclick={() => router.navigate('/private/dashboard')}>
@@ -484,6 +544,74 @@ spec:
 					{ label: 'Non-Compliant', value: podsSummary.nonCompliant, color: '#ef4444' }
 				]}
 			/>
+		</div>
+
+		<!-- RBAC & Pod Security Admission (PSA) Posture Audit -->
+		<div class="m9-card p-5 space-y-3" data-testid="posture-audit-card">
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<div>
+					<h2 class="font-bold text-base">Kubernetes RBAC &amp; Pod Security Admission (PSA) Posture Audit</h2>
+					<p class="text-xs opacity-65">
+						Flags ClusterRoleBindings granting <code>cluster-admin</code> or wildcard <code>*</code> permissions and namespaces missing <code>pod-security.kubernetes.io/enforce=restricted</code>
+					</p>
+				</div>
+				<div class="flex flex-wrap items-center gap-1.5">
+					{#if postureAudit}
+						<span class="badge badge-sm badge-error badge-soft font-semibold">
+							RBAC: {postureAudit.summary.rbacCount}
+						</span>
+						<span class="badge badge-sm badge-warning badge-soft font-semibold">
+							PSA: {postureAudit.summary.psaCount}
+						</span>
+					{/if}
+					<button
+						type="button"
+						class="btn btn-outline btn-primary btn-xs gap-1"
+						onclick={() =>
+							copilot.openWithPrompt(
+								`Inspect RBAC and PSA posture findings for cluster #${clusterId} using get_posture_audit and summarize exact kubectl remediations.`,
+								true
+							)}
+					>
+						<Icon name="sparkle" class="w-3.5 h-3.5" /> Ask AI
+					</button>
+				</div>
+			</div>
+
+			{#if postureAudit && postureAudit.findings.length > 0}
+				<div class="overflow-x-auto rounded-lg border border-base-300/80">
+					<table class="table table-xs table-zebra">
+						<thead>
+							<tr>
+								<th>Category</th>
+								<th>Severity</th>
+								<th>Resource</th>
+								<th>Finding</th>
+								<th>Remediation</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each postureAudit.findings as f}
+								<tr>
+									<td>
+										<span class="badge badge-xs font-semibold uppercase {f.category === 'rbac' ? 'badge-error badge-outline' : 'badge-warning badge-outline'}">
+											{f.category}
+										</span>
+									</td>
+									<td><SeverityBadge severity={String(f.severity ?? 'HIGH')} /></td>
+									<td class="font-mono text-xs">{f.resourceKind}/{f.resourceName}</td>
+									<td class="text-xs">{f.message}</td>
+									<td class="font-mono text-[11px] opacity-80">{f.remediation}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{:else}
+				<div class="alert alert-success alert-soft text-xs py-2.5">
+					<span>No wildcard RBAC or missing PSA <code>restricted</code> namespace gaps detected in the latest cluster sync.</span>
+				</div>
+			{/if}
 		</div>
 
 		{#if events.length > 0}
@@ -720,12 +848,119 @@ spec:
 			</RoleGate>
 		</div>
 
+		<!-- SBOM (CycloneDX) Cross-Cluster Package Search -->
+		<div class="m9-card p-4 space-y-3" data-testid="sbom-search-card">
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<div>
+					<h2 class="font-bold text-sm">CycloneDX SBOM Inventory — &ldquo;Where is Package X Running?&rdquo;</h2>
+					<p class="text-xs opacity-65">Search libraries captured by <code>m9-trawler</code> across all clusters (e.g. <code>openssl</code> &lt; <code>3.0.15</code>)</p>
+				</div>
+				<button
+					type="button"
+					class="btn btn-outline btn-primary btn-xs gap-1"
+					onclick={() =>
+						copilot.openWithPrompt(
+							`Search SBOMs across clusters for ${sbomPackageQuery.trim() || 'openssl'}${sbomLtVersion.trim() ? ` < ${sbomLtVersion.trim()}` : ' < 3.0.15'} using search_sbom_package and tell me which pods and images are impacted.`,
+							true
+						)}
+				>
+					<Icon name="sparkle" class="w-3.5 h-3.5" /> Ask AI
+				</button>
+			</div>
+			<form class="flex flex-wrap items-center gap-2" onsubmit={runSbomSearch}>
+				<input
+					type="text"
+					class="input input-bordered input-sm w-48"
+					data-testid="sbom-package-input"
+					placeholder="Package (e.g. openssl)"
+					bind:value={sbomPackageQuery}
+					required
+				/>
+				<input
+					type="text"
+					class="input input-bordered input-sm w-40"
+					data-testid="sbom-version-input"
+					placeholder="< Version (e.g. 3.0.15)"
+					bind:value={sbomLtVersion}
+				/>
+				<label class="label cursor-pointer gap-1.5 text-xs">
+					<input type="checkbox" class="checkbox checkbox-xs" bind:checked={sbomRunningOnly} />
+					Running only
+				</label>
+				<button
+					type="submit"
+					class="btn btn-secondary btn-sm gap-1.5"
+					data-testid="sbom-search-btn"
+					disabled={sbomSearching}
+				>
+					<Icon name="search" class="w-3.5 h-3.5" /> {sbomSearching ? 'Searching...' : 'Search SBOMs'}
+				</button>
+			</form>
+
+			{#if sbomResults}
+				<div class="space-y-2" data-testid="sbom-search-results">
+					<div class="text-xs font-semibold opacity-75">
+						Found <strong>{sbomResults.totalMatches}</strong> matching image component(s)
+					</div>
+					{#if sbomResults.matches.length > 0}
+						<div class="overflow-x-auto rounded-lg border border-base-300/80">
+							<table class="table table-xs table-zebra">
+								<thead>
+									<tr>
+										<th>Cluster</th>
+										<th>Image</th>
+										<th>Package &amp; Version</th>
+										<th>License / PURL</th>
+										<th>Running Pods</th>
+										<th>SBOM</th>
+									</tr>
+								</thead>
+								<tbody>
+									{#each sbomResults.matches as m}
+										<tr>
+											<td class="text-xs font-medium">{m.clusterName}</td>
+											<td class="font-mono text-xs">
+												{m.imageRef}
+												{#if m.runningInCluster}
+													<span class="badge badge-success badge-soft badge-xs ml-1">Running</span>
+												{/if}
+											</td>
+											<td class="font-mono text-xs font-semibold">
+												{m.packageName}@<span class="text-warning">{m.installedVersion}</span>
+											</td>
+											<td class="font-mono text-[11px] opacity-75 max-w-[220px] truncate" title={String(m.purl ?? '')}>
+												{m.license || '—'} · {m.purl || '—'}
+											</td>
+											<td class="font-mono text-[11px]">
+												{Array.isArray(m.pods) && m.pods.length > 0 ? (m.pods as string[]).join(', ') : '—'}
+											</td>
+											<td>
+												<a
+													href={`/api/clusters/${m.clusterId}/images/${m.imageId}/sbom?download=1`}
+													class="btn btn-ghost btn-xs gap-1"
+												>
+													<Icon name="download" class="w-3 h-3" /> CycloneDX
+												</a>
+											</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+					{:else}
+						<p class="text-xs opacity-65">No images matched that package/version query.</p>
+					{/if}
+				</div>
+			{/if}
+		</div>
+
 		<div class="m9-card overflow-x-auto">
 			<table class="table table-sm table-zebra">
 				<thead>
 					<tr>
 						<th>Image Reference</th>
 						<th>Status</th>
+						<th>SBOM</th>
 						<th>Critical</th>
 						<th>High</th>
 						<th>Medium</th>
@@ -742,6 +977,19 @@ spec:
 									<span class="badge badge-info badge-soft badge-xs">Queued</span>
 								{:else}
 									<span class="badge badge-success badge-soft badge-xs">Scanned</span>
+								{/if}
+							</td>
+							<td>
+								{#if Number(img.sbomComponentCount ?? 0) > 0}
+									<a
+										href={`/api/clusters/${clusterId}/images/${img.id}/sbom?download=1`}
+										class="badge badge-primary badge-soft badge-xs hover:badge-primary"
+										title="Download CycloneDX SBOM JSON"
+									>
+										{img.sbomComponentCount} pkgs
+									</a>
+								{:else}
+									<span class="text-xs opacity-40">—</span>
 								{/if}
 							</td>
 							<td><SeverityBadge severity="CRITICAL" count={Number(img.criticalIssues ?? 0)} /></td>
@@ -1197,6 +1445,15 @@ spec:
 					>
 						<Icon name="sparkle" class="w-3 h-3" /> Ask AI
 					</button>
+					{#if Number(selectedImageDetail.sbomComponentCount ?? 0) > 0}
+						<a
+							href={`/api/clusters/${clusterId}/images/${selectedImageDetail.id}/sbom?download=1`}
+							class="btn btn-outline btn-secondary btn-xs gap-1"
+							data-testid="export-sbom-btn"
+						>
+							<Icon name="download" class="w-3 h-3" /> Export CycloneDX SBOM ({selectedImageDetail.sbomComponentCount})
+						</a>
+					{/if}
 					{#if selectedScanResultId}
 						<a href={`/api/images/scan/issues/${selectedScanResultId}/download`} class="btn btn-outline btn-xs gap-1">
 							<Icon name="download" class="w-3 h-3" /> Export CVEs CSV

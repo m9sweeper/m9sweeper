@@ -943,23 +943,29 @@ async fn get_cluster_pentest_manifest(
 
 pub fn falco_router() -> Router<AppState> {
     Router::new()
-        .route("/", get(list_falco_events))
-        .route("/count", get(count_falco_events))
-        .route("/download", get(download_falco_csv))
-        .route("/rules", get(list_falco_rules).post(create_falco_rule))
+        .route("/api/falco", get(list_falco_events))
+        .route("/api/falco/count", get(count_falco_events))
+        .route("/api/falco/download", get(download_falco_csv))
         .route(
-            "/rules/{ruleId}",
+            "/api/falco/rules",
+            get(list_falco_rules).post(create_falco_rule),
+        )
+        .route(
+            "/api/falco/rules/{ruleId}",
             put(update_falco_rule).delete(delete_falco_rule),
         )
-        .route("/{eventId}", get(get_falco_event))
-        .route("/{clusterId}/create", post(ingest_falco_event))
-        .route("/{clusterId}/findsetting", get(get_falco_settings))
-        .route("/{clusterId}/settings", post(save_falco_settings))
+        .route("/api/falco/{eventId}", get(get_falco_event))
+        .route("/api/falco/{clusterId}/create", post(ingest_falco_event))
+        .route(
+            "/api/falco/{clusterId}/findsetting",
+            get(get_falco_settings),
+        )
+        .route("/api/falco/{clusterId}/settings", post(save_falco_settings))
 }
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .nest("/api/falco", falco_router())
+        .merge(falco_router())
         .route("/api/kubesec", post(score_kubesec_manifest))
         .route("/api/kubesec/listnamespaces", get(kubesec_list_namespaces))
         .route("/api/kubesec/listpods", get(kubesec_list_pods))

@@ -14,6 +14,7 @@ use crate::{
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial_schema.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_query_indexes.sql");
+const MIGRATION_0003: &str = include_str!("../migrations/0003_sbom_and_posture.sql");
 
 pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     sqlx::query(
@@ -28,6 +29,7 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     for (version, sql) in [
         ("0001_initial_schema", MIGRATION_0001),
         ("0002_query_indexes", MIGRATION_0002),
+        ("0003_sbom_and_posture", MIGRATION_0003),
     ] {
         let already: Option<String> =
             sqlx::query_scalar("SELECT version FROM _m9_migrations WHERE version = $1")
@@ -308,7 +310,106 @@ pub async fn seed_demo_data(pool: &PgPool) -> AppResult<()> {
     .execute(pool)
     .await;
 
+    // Seed deterministic CycloneDX SBOM components for demo images (idempotent)
+    if let Ok(Some(legacy_img_id)) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM images WHERE cluster_id = $1 AND name = 'demo/legacy-api' AND deleted_at IS NULL LIMIT 1",
+    )
+    .bind(cid)
+    .fetch_optional(pool)
+    .await
+    {
+        if let Ok(legacy_pod_id) = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO kubernetes_pods (cluster_id, namespace, name, pod_uid, pod_status, compliant)
+             VALUES ($1, 'payments', 'legacy-api-7f8b9c-x2k4p', 'demo-pod-uid-legacy', 'Running', FALSE)
+             ON CONFLICT (cluster_id, namespace, name) DO UPDATE SET pod_status = 'Running'
+             RETURNING id",
+        )
+        .bind(cid)
+        .fetch_one(pool)
+        .await
+        {
+            let _ = sqlx::query(
+                "INSERT INTO pod_images (pod_id, image_id, container_name, container_type)
+                 VALUES ($1, $2, 'legacy-api', 'container') ON CONFLICT DO NOTHING",
+            )
+            .bind(legacy_pod_id)
+            .bind(legacy_img_id)
+            .execute(pool)
+            .await;
+        }
+
+        let raw_cdx = serde_json::json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "metadata": { "component": { "name": "ghcr.io/demo/legacy-api:0.9.1", "type": "container" } },
+            "components": [
+                { "type": "library", "name": "openssl", "version": "3.0.14-r0", "purl": "pkg:apk/alpine/openssl@3.0.14-r0", "licenses": [{ "license": { "id": "Apache-2.0" } }] },
+                { "type": "library", "name": "musl", "version": "1.2.4", "purl": "pkg:apk/alpine/musl@1.2.4", "licenses": [{ "license": { "id": "MIT" } }] },
+                { "type": "library", "name": "curl", "version": "8.5.0", "purl": "pkg:apk/alpine/curl@8.5.0", "licenses": [{ "license": { "id": "curl" } }] }
+            ]
+        });
+        if let Ok(Some(sbom_id)) = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO image_sboms (image_id, format, spec_version, component_count, raw_sbom)
+             VALUES ($1, 'cyclonedx', '1.6', 3, $2)
+             ON CONFLICT (image_id) DO NOTHING RETURNING id",
+        )
+        .bind(legacy_img_id)
+        .bind(&raw_cdx)
+        .fetch_optional(pool)
+        .await
+        {
+            for (cname, ver, purl, lic) in [
+                ("openssl", "3.0.14-r0", "pkg:apk/alpine/openssl@3.0.14-r0", "Apache-2.0"),
+                ("musl", "1.2.4", "pkg:apk/alpine/musl@1.2.4", "MIT"),
+                ("curl", "8.5.0", "pkg:apk/alpine/curl@8.5.0", "curl"),
+            ] {
+                let _ = sqlx::query(
+                    "INSERT INTO image_sbom_components (image_id, sbom_id, name, version, purl, component_type, license)
+                     VALUES ($1, $2, $3, $4, $5, 'library', $6)",
+                )
+                .bind(legacy_img_id)
+                .bind(sbom_id)
+                .bind(cname)
+                .bind(ver)
+                .bind(purl)
+                .bind(lic)
+                .execute(pool)
+                .await;
+            }
+        }
+    }
+
+    // Seed baseline RBAC & PSA posture findings if none have been synced yet
+    let existing_posture: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM cluster_posture_findings WHERE cluster_id = $1",
+    )
+    .bind(cid)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    if existing_posture == 0 {
+        let _ = sqlx::query(
+            "INSERT INTO cluster_posture_findings (cluster_id, category, severity, resource_kind, resource_name, namespace, message, remediation)
+             VALUES
+               ($1, 'psa', 'HIGH', 'Namespace', 'default', 'default', 'Namespace is missing pod-security.kubernetes.io/enforce=restricted label', 'Run: kubectl label ns default pod-security.kubernetes.io/enforce=restricted'),
+               ($1, 'rbac', 'CRITICAL', 'ClusterRoleBinding', 'dev-cluster-admin-binding', '', 'ClusterRoleBinding grants cluster-admin privileges to non-system subject', 'Replace cluster-admin binding with a namespace-scoped RoleBinding')",
+        )
+        .bind(cid)
+        .execute(pool)
+        .await;
+    }
+
     Ok(())
+}
+
+struct PostureFindingRow {
+    category: &'static str,
+    severity: &'static str,
+    resource_kind: &'static str,
+    resource_name: String,
+    namespace: String,
+    message: String,
+    remediation: String,
 }
 
 pub async fn sync_all_clusters(state: &AppState) -> AppResult<()> {
@@ -332,6 +433,8 @@ pub async fn sync_all_clusters(state: &AppState) -> AppResult<()> {
             continue;
         };
 
+        let mut posture_findings: Vec<PostureFindingRow> = Vec::new();
+
         if let Ok(namespaces) = k8s.list_paginated("/api/v1/namespaces", 500).await {
             for ns in namespaces {
                 if let Some(name) = ns
@@ -342,6 +445,40 @@ pub async fn sync_all_clusters(state: &AppState) -> AppResult<()> {
                         .pointer("/metadata/uid")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("");
+                    let enforce_label = ns
+                        .pointer("/metadata/labels/pod-security.kubernetes.io~1enforce")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let is_system_ns = matches!(
+                        name,
+                        "kube-system" | "kube-public" | "kube-node-lease" | "gatekeeper-system"
+                    );
+                    if !is_system_ns && enforce_label != "restricted" {
+                        let sev = if enforce_label.is_empty() || enforce_label == "privileged" {
+                            "HIGH"
+                        } else {
+                            "MEDIUM"
+                        };
+                        let msg = if enforce_label.is_empty() {
+                            "Namespace is missing pod-security.kubernetes.io/enforce=restricted label".to_string()
+                        } else {
+                            format!(
+                                "Namespace PSA enforce level is '{enforce_label}' instead of 'restricted'"
+                            )
+                        };
+                        posture_findings.push(PostureFindingRow {
+                            category: "psa",
+                            severity: sev,
+                            resource_kind: "Namespace",
+                            resource_name: name.to_string(),
+                            namespace: name.to_string(),
+                            message: msg,
+                            remediation: format!(
+                                "kubectl label namespace {name} pod-security.kubernetes.io/enforce=restricted --overwrite"
+                            ),
+                        });
+                    }
+
                     let _ = sqlx::query(
                         "INSERT INTO kubernetes_namespaces (cluster_id, name, k8s_uid, compliant, updated_at)
                          VALUES ($1, $2, $3, TRUE, NOW())
@@ -354,6 +491,143 @@ pub async fn sync_all_clusters(state: &AppState) -> AppResult<()> {
                     .await;
                 }
             }
+        }
+
+        // Audit Kubernetes RBAC: ClusterRoles with wildcard '*' verbs/resources + ClusterRoleBindings granting cluster-admin
+        let mut wildcard_roles = std::collections::HashSet::<String>::new();
+        if let Ok(roles) = k8s
+            .list_paginated("/apis/rbac.authorization.k8s.io/v1/clusterroles", 500)
+            .await
+        {
+            for role in roles {
+                let rname = role
+                    .pointer("/metadata/name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if rname.starts_with("system:") || rname == "cluster-admin" {
+                    continue;
+                }
+                let has_wildcard = role
+                    .get("rules")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|rules| {
+                        rules.iter().any(|rule| {
+                            let wild_verb = rule
+                                .get("verbs")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|vs| vs.iter().any(|v| v.as_str() == Some("*")));
+                            let wild_res = rule
+                                .get("resources")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|rs| rs.iter().any(|v| v.as_str() == Some("*")));
+                            wild_verb && wild_res
+                        })
+                    });
+                if has_wildcard {
+                    wildcard_roles.insert(rname.to_string());
+                    posture_findings.push(PostureFindingRow {
+                        category: "rbac",
+                        severity: "HIGH",
+                        resource_kind: "ClusterRole",
+                        resource_name: rname.to_string(),
+                        namespace: String::new(),
+                        message: format!(
+                            "ClusterRole '{rname}' grants wildcard '*' verbs on '*' resources"
+                        ),
+                        remediation:
+                            "Restrict rules to explicit API groups, resources, and least-privilege verbs"
+                                .to_string(),
+                    });
+                }
+            }
+        }
+
+        if let Ok(bindings) = k8s
+            .list_paginated(
+                "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+                500,
+            )
+            .await
+        {
+            for binding in bindings {
+                let bname = binding
+                    .pointer("/metadata/name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if bname.starts_with("system:") || bname == "cluster-admin" {
+                    continue;
+                }
+                let role_ref = binding
+                    .pointer("/roleRef/name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let subjects_desc = binding
+                    .get("subjects")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|s| {
+                                let k = s.get("kind").and_then(serde_json::Value::as_str)?;
+                                let n = s.get("name").and_then(serde_json::Value::as_str)?;
+                                Some(format!("{k}:{n}"))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown subject".to_string());
+                if role_ref == "cluster-admin" {
+                    posture_findings.push(PostureFindingRow {
+                        category: "rbac",
+                        severity: "CRITICAL",
+                        resource_kind: "ClusterRoleBinding",
+                        resource_name: bname.to_string(),
+                        namespace: String::new(),
+                        message: format!(
+                            "ClusterRoleBinding '{bname}' grants cluster-admin to {subjects_desc}"
+                        ),
+                        remediation: "Replace with a least-privilege namespace-scoped RoleBinding"
+                            .to_string(),
+                    });
+                } else if wildcard_roles.contains(role_ref) {
+                    posture_findings.push(PostureFindingRow {
+                        category: "rbac",
+                        severity: "HIGH",
+                        resource_kind: "ClusterRoleBinding",
+                        resource_name: bname.to_string(),
+                        namespace: String::new(),
+                        message: format!(
+                            "ClusterRoleBinding '{bname}' binds wildcard ClusterRole '{role_ref}' to {subjects_desc}"
+                        ),
+                        remediation:
+                            "Bind a scoped Role/ClusterRole without wildcard '*' permissions"
+                                .to_string(),
+                    });
+                }
+            }
+        }
+
+        // Atomically replace live posture audit snapshot for this cluster
+        let _ = sqlx::query("DELETE FROM cluster_posture_findings WHERE cluster_id = $1")
+            .bind(cluster_id)
+            .execute(&state.db)
+            .await;
+        for f in posture_findings {
+            let _ = sqlx::query(
+                "INSERT INTO cluster_posture_findings
+                    (cluster_id, category, severity, resource_kind, resource_name, namespace, message, remediation)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(cluster_id)
+            .bind(f.category)
+            .bind(f.severity)
+            .bind(f.resource_kind)
+            .bind(f.resource_name)
+            .bind(f.namespace)
+            .bind(f.message)
+            .bind(f.remediation)
+            .execute(&state.db)
+            .await;
         }
 
         if let Ok(pods) = k8s.list_paginated("/api/v1/pods", 500).await {

@@ -3,7 +3,7 @@ import { test, expect } from '@playwright/test';
 const ADMIN_EMAIL = process.env.M9_ADMIN_EMAIL ?? 'super.admin@m9sweeper.io';
 const ADMIN_PASS = process.env.M9_ADMIN_PASS ?? 'ChangeMeImmediately!2026';
 
-test.describe('Live In-Cluster Kubernetes Workflows (k3s 1.34-1.37)', () => {
+test.describe('Live In-Cluster Kubernetes Workflows (K8s 1.31-1.38)', () => {
 	test.beforeEach(async ({ page }) => {
 		await page.goto('/public/login');
 		await page.getByTestId('login-email').fill(ADMIN_EMAIL);
@@ -173,12 +173,71 @@ test.describe('Live In-Cluster Kubernetes Workflows (k3s 1.34-1.37)', () => {
 						description: 'E2E synthetic critical vulnerability',
 						extraData: {}
 					}
-				]
+				],
+				sbom: {
+					format: 'cyclonedx',
+					specVersion: '1.6',
+					components: [
+						{
+							name: 'libexpat',
+							version: '2.5.0-r0',
+							purl: 'pkg:apk/alpine/libexpat@2.5.0-r0',
+							componentType: 'library',
+							license: 'MIT'
+						}
+					],
+					rawSbom: {
+						bomFormat: 'CycloneDX',
+						specVersion: '1.6',
+						components: [{ type: 'library', name: 'libexpat', version: '2.5.0-r0' }]
+					}
+				}
 			}
 		});
 		expect(completeResp.ok()).toBeTruthy();
-		const completedBody = (await completeResp.json()) as { scanResultId: number; issuesStored: number };
+		const completedBody = (await completeResp.json()) as {
+			imageId: number;
+			scanResultId: number;
+			issuesStored: number;
+			sbomComponentsStored: number;
+		};
 		expect(completedBody.issuesStored).toBe(1);
+		expect(completedBody.sbomComponentsStored).toBe(1);
+
+		// Verify CycloneDX SBOM persistence, version-aware package search, and attachment download
+		const sbomSearchHit = await page.request.get('/api/sbom/search?package=libexpat&ltVersion=2.6.0');
+		expect(sbomSearchHit.ok()).toBeTruthy();
+		const hitBody = (await sbomSearchHit.json()) as { totalMatches: number };
+		expect(hitBody.totalMatches).toBeGreaterThanOrEqual(1);
+
+		const sbomSearchMiss = await page.request.get('/api/sbom/search?package=libexpat&ltVersion=2.4.0');
+		expect(sbomSearchMiss.ok()).toBeTruthy();
+		const missBody = (await sbomSearchMiss.json()) as { totalMatches: number };
+		expect(missBody.totalMatches).toBe(0);
+
+		const sbomJsonResp = await page.request.get(`/api/clusters/1/images/${completedBody.imageId}/sbom`);
+		expect(sbomJsonResp.ok()).toBeTruthy();
+		const sbomJson = (await sbomJsonResp.json()) as { format: string; componentCount: number; bom: { bomFormat: string } };
+		expect(sbomJson.format).toBe('cyclonedx');
+		expect(sbomJson.componentCount).toBe(1);
+		expect(sbomJson.bom.bomFormat).toBe('CycloneDX');
+
+		const sbomDlResp = await page.request.get(`/api/clusters/1/images/${completedBody.imageId}/sbom?download=1`);
+		expect(sbomDlResp.ok()).toBeTruthy();
+		expect(sbomDlResp.headers()['content-type']).toContain('application/vnd.cyclonedx+json');
+		expect(sbomDlResp.headers()['content-disposition']).toContain('attachment');
+
+		// Verify RBAC & PSA Posture Audit API
+		const postureResp = await page.request.get('/api/clusters/1/posture-audit');
+		expect(postureResp.ok()).toBeTruthy();
+		const postureBody = (await postureResp.json()) as {
+			clusterId: number;
+			summary: { total: number; rbacCount: number; psaCount: number };
+			findings: Array<{ category: string }>;
+		};
+		expect(postureBody.clusterId).toBe(1);
+		expect(postureBody.summary.total).toBeGreaterThanOrEqual(1);
+		expect(postureBody.findings.length).toBe(postureBody.summary.total);
 
 		const issuesResp = await page.request.get(`/api/images/scan/issues/${completedBody.scanResultId}`);
 		expect(issuesResp.ok()).toBeTruthy();

@@ -11,15 +11,18 @@ export SMTP_PORT="1025"
 export SERVER_BASE_URL="http://127.0.0.1:3000"
 export CARGO_TARGET_DIR="/home/jacob/.m9-target"
 
-echo "=== 1. Building m9-dash + running live Postgres 19 integration test ==="
-su - jacob -c "source \$HOME/.cargo/env && cd /mnt/c/Users/jacob/projects/m9sweeper/rewrite && CARGO_TARGET_DIR=/home/jacob/.m9-target DATABASE_URL=$DATABASE_URL cargo build -p m9-dash && CARGO_TARGET_DIR=/home/jacob/.m9-target DATABASE_URL=$DATABASE_URL cargo test -p m9-dash --test postgres_integration -- --ignored"
+echo "=== 1. Building m9-dash ==="
+su - jacob -c "source \$HOME/.cargo/env && cd /mnt/c/Users/jacob/projects/m9sweeper/rewrite && CARGO_TARGET_DIR=/home/jacob/.m9-target cargo build -p m9-dash"
 
 BIN="/home/jacob/.m9-target/debug/m9-dash"
 
-echo "=== 2. Running 46-table database:migrate + demo:seed against live PostgreSQL 19 ==="
+echo "=== 2. Running 49-table database:migrate + demo:seed against live PostgreSQL 19 ==="
 "$BIN" cli database:wait
 "$BIN" cli database:migrate
 "$BIN" cli demo:seed
+
+echo "=== 2b. Running live PostgreSQL 19 EXPLAIN index verification (28 hot-path queries) ==="
+su - jacob -c "source \$HOME/.cargo/env && cd /mnt/c/Users/jacob/projects/m9sweeper/rewrite && CARGO_TARGET_DIR=/home/jacob/.m9-target DATABASE_URL=$DATABASE_URL cargo test -p m9-dash --test postgres_integration -- --ignored"
 
 echo "=== 3. Starting live m9-dash server ==="
 "$BIN" serve > /tmp/m9-dash.log 2>&1 &

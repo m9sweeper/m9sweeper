@@ -98,4 +98,33 @@ test.describe('Cluster Workspace Full Parity (10 Tabs + 8 Reports)', () => {
 		await page.getByTestId('refresh-probes-btn').click();
 		await expect(page.getByText('Live component health probes refreshed')).toBeVisible();
 	});
+
+	test('verifies RBAC & PSA Posture Audit card and CycloneDX SBOM package search & export UI', async ({ page }) => {
+		await page.goto('/private/clusters/1/summary');
+		const postureCard = page.getByTestId('posture-audit-card');
+		await expect(postureCard).toBeVisible();
+		await expect(postureCard).toContainText('RBAC');
+		await expect(postureCard).toContainText('PSA');
+
+		await page.goto('/private/clusters/1/images');
+		await expect(page.getByTestId('sbom-search-card')).toBeVisible();
+		await page.getByTestId('sbom-package-input').fill('openssl');
+		await page.getByTestId('sbom-version-input').fill('3.0.15');
+		await page.getByTestId('sbom-search-btn').click();
+
+		const results = page.getByTestId('sbom-search-results');
+		await expect(results).toBeVisible();
+		await expect(results).toContainText('ghcr.io/demo/legacy-api:0.9.1');
+		await expect(results).toContainText('3.0.14-r0');
+
+		// Filter below installed version -> 0 matches
+		await page.getByTestId('sbom-version-input').fill('3.0.10');
+		await page.getByTestId('sbom-search-btn').click();
+		await expect(results).toContainText('No images matched');
+
+		// Inspect legacy-api image modal and verify CycloneDX SBOM export button
+		const legacyRow = page.locator('tr', { hasText: 'demo/legacy-api:0.9.1' }).first();
+		await legacyRow.getByRole('button', { name: 'Inspect' }).click();
+		await expect(page.getByTestId('export-sbom-btn')).toBeVisible();
+	});
 });

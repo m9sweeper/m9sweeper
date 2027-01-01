@@ -179,6 +179,31 @@ export const READ_TOOLS: Record<string, ReadToolSpec> = {
 			const cid = asPositiveInt(args.clusterId, 1)!;
 			return api.get(`/api/reports/security-audit-report?clusterId=${cid}&format=json`);
 		}
+	},
+	search_sbom_package: {
+		name: 'search_sbom_package',
+		description:
+			'Search CycloneDX SBOMs across clusters ("Where is package X running?"), optionally filtering versions < ltVersion (e.g. openssl < 3.0.15). Args: { package: string, ltVersion?: string, clusterId?: number, runningOnly?: boolean }',
+		execute: async (args) => {
+			const pkg = asStr(args.package);
+			if (!pkg) throw new Error('package name is required');
+			const params = new URLSearchParams({ package: pkg });
+			const lt = asStr(args.ltVersion);
+			if (lt) params.set('ltVersion', lt);
+			const cid = asPositiveInt(args.clusterId);
+			if (cid) params.set('clusterId', String(cid));
+			if (args.runningOnly === true) params.set('runningOnly', 'true');
+			return api.get(`/api/sbom/search?${params.toString()}`);
+		}
+	},
+	get_posture_audit: {
+		name: 'get_posture_audit',
+		description:
+			'Get Kubernetes RBAC (cluster-admin / wildcard * permissions) and Pod Security Admission (PSA restricted) posture audit findings for a cluster. Args: { clusterId: number }',
+		execute: async (args) => {
+			const cid = asPositiveInt(args.clusterId, 1)!;
+			return api.get(`/api/clusters/${cid}/posture-audit`);
+		}
 	}
 };
 

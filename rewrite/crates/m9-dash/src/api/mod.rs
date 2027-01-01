@@ -143,7 +143,7 @@ pub fn build_app_router(state: AppState) -> Router {
 
     if state.config.server_mode == ServerMode::FalcoOnly {
         return common_ops
-            .nest("/api/falco", security_routes::falco_router())
+            .merge(security_routes::falco_router())
             .layer(axum::middleware::from_fn(
                 security_middleware::security_middleware,
             ))

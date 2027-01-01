@@ -1,6 +1,6 @@
 use axum::{
     extract::{FromRequestParts, Query},
-    http::{HeaderMap, header, request::Parts},
+    http::{HeaderMap, Method, header, request::Parts},
 };
 use m9_shared::auth::Authority;
 use serde::{Deserialize, Serialize};
@@ -197,13 +197,14 @@ impl FromRequestParts<AppState> for AuthUser {
             return authenticate_session(&state.db, token).await;
         }
 
-        // 3. Query `?key=` ONLY for legacy webhook ingestion paths (Falco/kube-bench/kube-hunter/pentest)
+        // 3. Query `?key=` ONLY for POST webhook ingestion paths (Falco/kube-bench/kube-hunter/pentest)
         // to prevent API key leakage via URLs on human control-plane endpoints.
-        let path = parts.uri.path();
-        let allow_query_key = path.starts_with("/api/falco/")
-            || path.starts_with("/api/kube-bench/")
-            || path.starts_with("/api/kubehunter/")
-            || path.starts_with("/api/cluster-pentest/");
+        let full_path = parts.uri.path();
+        let allow_query_key = parts.method == Method::POST
+            && ((full_path.starts_with("/api/falco/") && full_path.ends_with("/create"))
+                || full_path.starts_with("/api/kube-bench/")
+                || full_path.starts_with("/api/kubehunter/")
+                || full_path.starts_with("/api/cluster-pentest/"));
         if allow_query_key
             && let Ok(Query(q)) = Query::<KeyQuery>::from_request_parts(parts, state).await
             && let Some(key) = q.key.filter(|k| !k.is_empty())

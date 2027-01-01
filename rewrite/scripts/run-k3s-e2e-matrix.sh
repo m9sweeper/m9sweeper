@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSIONS="${VERSIONS:-1.34,1.35,1.36,1.37}"
+VERSIONS="${VERSIONS:-1.31,1.32,1.33,1.34,1.35,1.36,1.37,1.38}"
 REWRITE_ROOT="/mnt/c/Users/jacob/projects/m9sweeper/rewrite"
 TARGET_DIR="/home/jacob/.m9-target"
 E2E_API_KEY="m9s_k3se2e.supersecretkey1234567890"
@@ -93,9 +93,10 @@ for ver in "${VER_LIST[@]}"; do
   kubectl -n m9sweeper-system rollout status deployment/m9sweeper-trawler --timeout=120s
   kubectl -n m9sweeper-system get pods -o wide
 
-  # 1. Verify in-cluster K8s API sync (namespaces & pods)
+  # 1. Verify in-cluster K8s API sync (namespaces, pods, RBAC & PSA posture audit)
   DASH_POD=$(kubectl -n m9sweeper-system get pod -l app.kubernetes.io/name=m9-dash -o jsonpath='{.items[0].metadata.name}')
-  echo "[v${ver}] 1/6 Running live in-cluster cluster:sync + demo:seed..."
+  echo "[v${ver}] 1/6 Running live in-cluster cluster:sync (with RBAC/PSA posture audit) + demo:seed..."
+  kubectl create clusterrolebinding m9-e2e-risky-admin --clusterrole=cluster-admin --serviceaccount=default:default >/dev/null 2>&1 || true
   kubectl -n m9sweeper-system exec "$DASH_POD" -- /m9-dash cli cluster:sync
   kubectl -n m9sweeper-system exec "$DASH_POD" -- /m9-dash cli demo:seed
 
@@ -117,6 +118,19 @@ for ver in "${VER_LIST[@]}"; do
     fi
     sleep 1
   done
+
+  # Verify live RBAC & PSA posture audit findings from cluster:sync
+  POSTURE_JSON=$(curl -fsS http://127.0.0.1:3000/api/clusters/1/posture-audit -H "Authorization: Bearer $E2E_API_KEY")
+  RBAC_COUNT=$(echo "$POSTURE_JSON" | jq -r '.summary.rbacCount')
+  PSA_COUNT=$(echo "$POSTURE_JSON" | jq -r '.summary.psaCount')
+  echo "[v${ver}] Live cluster:sync posture audit: rbacCount=${RBAC_COUNT}, psaCount=${PSA_COUNT}"
+  if [[ "$RBAC_COUNT" -lt 1 ]] || [[ "$PSA_COUNT" -lt 1 ]]; then
+    echo "ERROR: Expected live RBAC & PSA posture findings from cluster:sync!"
+    kubectl delete clusterrolebinding m9-e2e-risky-admin >/dev/null 2>&1 || true
+    cleanup_pf
+    exit 1
+  fi
+  kubectl delete clusterrolebinding m9-e2e-risky-admin >/dev/null 2>&1 || true
 
   # 2. Verify REAL Kubernetes ValidatingWebhookConfiguration over Rustls HTTPS (:443 -> :8443)!
   echo "[v${ver}] 2/6 Testing REAL kube-apiserver ValidatingWebhookConfiguration over HTTPS..."
@@ -167,6 +181,18 @@ for ver in "${VER_LIST[@]}"; do
     exit 1
   fi
 
+  # Verify real CycloneDX SBOM was captured & indexed by m9-trawler for alpine:3.21
+  SBOM_COUNT=$(curl -fsS "http://127.0.0.1:3000/api/clusters/1/images/${IMG_ID}/sbom" \
+    -H "Authorization: Bearer $E2E_API_KEY" | jq -r '.componentCount // 0')
+  SBOM_SEARCH_HITS=$(curl -fsS "http://127.0.0.1:3000/api/sbom/search?package=musl&clusterId=1" \
+    -H "Authorization: Bearer $E2E_API_KEY" | jq -r '.totalMatches // 0')
+  echo "[v${ver}] REAL m9-trawler CycloneDX SBOM captured: ${SBOM_COUNT} components, musl search hits=${SBOM_SEARCH_HITS}"
+  if [[ "$SBOM_COUNT" -lt 1 ]] || [[ "$SBOM_SEARCH_HITS" -lt 1 ]]; then
+    echo "ERROR: Expected real CycloneDX SBOM components and musl search hit for alpine:3.21!"
+    cleanup_pf
+    exit 1
+  fi
+
   # 4. Verify REAL Falco Bulkhead (m9sweeper-dash-falco) isolation + ?key= ingestion!
   echo "[v${ver}] 4/6 Testing REAL Falco Bulkhead (SERVER_MODE=falco-only)..."
   BULKHEAD_404=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3001/api/clusters)
@@ -213,6 +239,19 @@ for ver in "${VER_LIST[@]}"; do
     fi
     sleep 1
   done
+
+  # Verify live RBAC & PSA posture audit findings from cluster:sync
+  POSTURE_JSON=$(curl -fsS http://127.0.0.1:3000/api/clusters/1/posture-audit -H "Authorization: Bearer $E2E_API_KEY")
+  RBAC_COUNT=$(echo "$POSTURE_JSON" | jq -r '.summary.rbacCount')
+  PSA_COUNT=$(echo "$POSTURE_JSON" | jq -r '.summary.psaCount')
+  echo "[v${ver}] Live cluster:sync posture audit: rbacCount=${RBAC_COUNT}, psaCount=${PSA_COUNT}"
+  if [[ "$RBAC_COUNT" -lt 1 ]] || [[ "$PSA_COUNT" -lt 1 ]]; then
+    echo "ERROR: Expected live RBAC & PSA posture findings from cluster:sync!"
+    kubectl delete clusterrolebinding m9-e2e-risky-admin >/dev/null 2>&1 || true
+    cleanup_pf
+    exit 1
+  fi
+  kubectl delete clusterrolebinding m9-e2e-risky-admin >/dev/null 2>&1 || true
   if [[ "$CRD_OK" -ne 1 ]]; then
     echo "ERROR: Gatekeeper did not register k8srequiredlabels CRD in time"
     cleanup_pf

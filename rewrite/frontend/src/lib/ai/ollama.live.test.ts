@@ -8,7 +8,9 @@ import { createDefaultProviderConfig, fetchOllamaModels, streamChatCompletion } 
 import { extractActionPlan, extractReadToolCall } from './planParser';
 import { buildSystemPrompt } from './tools';
 
-const OLLAMA_URL = process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434';
+const OLLAMA_URL =
+	(globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.OLLAMA_URL ??
+	'http://127.0.0.1:11434';
 
 describe('Live Ollama Server Prompt & HITL Tool Validation', () => {
 	it('validates live Ollama streaming, Tier-1 m9-tool read call, and Tier-2 m9-plan generation', async () => {

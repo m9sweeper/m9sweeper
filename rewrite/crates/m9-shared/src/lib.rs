@@ -7,6 +7,7 @@ pub mod compliance;
 pub mod cron;
 pub mod image_ref;
 pub mod kubesec;
+pub mod sbom;
 pub mod sigv4;
 pub mod trivy;
 

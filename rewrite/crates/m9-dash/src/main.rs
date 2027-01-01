@@ -260,6 +260,9 @@ mod tests {
             ("GET", "/api/reports/security-audit-report"),
             ("GET", "/api/reports/sarif"),
             ("GET", "/api/clusters/1/health-probes"),
+            ("GET", "/api/clusters/1/posture-audit"),
+            ("GET", "/api/sbom/search?package=openssl"),
+            ("GET", "/api/clusters/1/images/1/sbom"),
             ("GET", "/api/scanners"),
             ("POST", "/api/scanners"),
             ("POST", "/api/clusters/1/images/scan-all"),
@@ -330,6 +333,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(falco_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Verify nested `/api/falco/{id}/create?key=...` resolves OriginalUri and enters API key verification
+        let nested_key_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/falco/1/create?key=malformed_without_dot")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nested_key_resp.status(), StatusCode::UNAUTHORIZED);
+        let nested_body = axum::body::to_bytes(nested_key_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&nested_body).contains("invalid api key format"),
+            "expected nested Falco ?key= to reach API key parser, got: {}",
+            String::from_utf8_lossy(&nested_body)
+        );
 
         let clusters_resp = app
             .oneshot(

@@ -16,10 +16,10 @@
 	let quickPrompts = $derived.by(() => {
 		const cid = copilot.routeContext.clusterId ?? 1;
 		return [
-			`Audit cluster #${cid} critical risks and propose a remediation plan.`,
+			`Audit cluster #${cid} RBAC, PSA restricted posture, and critical risks.`,
+			`Where is openssl < 3.0.15 running across clusters?`,
 			`Check cluster #${cid} live health probes and tell me what needs attention.`,
-			`Summarize recent Falco alerts in cluster #${cid} and suggest noise-reduction rules.`,
-			`Review Gatekeeper posture in cluster #${cid} and draft a dryrun constraint plan.`
+			`Summarize recent Falco alerts in cluster #${cid} and suggest noise-reduction rules.`
 		];
 	});
 

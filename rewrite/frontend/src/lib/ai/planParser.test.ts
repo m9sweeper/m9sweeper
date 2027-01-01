@@ -21,6 +21,18 @@ describe('AI Copilot planParser & HITL guardrails', () => {
 
 		const mutatingAttempt = '```m9-tool\n{"tool":"toggle_admission_webhook","args":{"clusterId":1,"enabled":true}}\n```';
 		expect(extractReadToolCall(mutatingAttempt)).toBeNull();
+
+		const sbomTool = '```m9-tool\n{"tool":"search_sbom_package","args":{"package":"openssl","ltVersion":"3.0.15"}}\n```';
+		expect(extractReadToolCall(sbomTool)).toEqual({
+			tool: 'search_sbom_package',
+			args: { package: 'openssl', ltVersion: '3.0.15' }
+		});
+
+		const postureTool = '```m9-tool\n{"tool":"get_posture_audit","args":{"clusterId":1}}\n```';
+		expect(extractReadToolCall(postureTool)).toEqual({
+			tool: 'get_posture_audit',
+			args: { clusterId: 1 }
+		});
 	});
 
 	it('extracts and validates Tier-2 Human-in-the-Loop Action Plans with RBAC pre-flight', () => {

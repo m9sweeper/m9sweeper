@@ -1,11 +1,14 @@
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{StatusCode, header},
     response::IntoResponse,
     routing::{delete, get, post},
 };
-use m9_shared::auth::Authority;
+use m9_shared::{
+    auth::Authority,
+    sbom::{SbomComponent, version_is_less_than},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -44,6 +47,41 @@ struct ScanIssuePayload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SbomPayload {
+    #[serde(default = "default_cyclonedx")]
+    format: String,
+    #[serde(default = "default_spec_version")]
+    spec_version: String,
+    #[serde(default)]
+    components: Vec<SbomComponent>,
+    #[serde(default)]
+    raw_sbom: Value,
+}
+
+fn default_cyclonedx() -> String {
+    "cyclonedx".into()
+}
+fn default_spec_version() -> String {
+    "1.5".into()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SbomSearchQuery {
+    package: String,
+    lt_version: Option<String>,
+    cluster_id: Option<i64>,
+    #[serde(default)]
+    running_only: bool,
+}
+
+#[derive(Deserialize)]
+struct SbomDownloadQuery {
+    download: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CompleteJobReq {
     worker_id: String,
     image_digest: Option<String>,
@@ -56,6 +94,8 @@ struct CompleteJobReq {
     summary: String,
     #[serde(default)]
     issues: Vec<ScanIssuePayload>,
+    #[serde(default)]
+    sbom: Option<SbomPayload>,
 }
 
 #[derive(Deserialize)]
@@ -322,12 +362,58 @@ async fn complete_scan_job(
         .await?;
     }
 
+    let mut sbom_components_stored: usize = 0;
+    if let Some(ref sbom) = body.sbom {
+        let comp_count = i32::try_from(sbom.components.len().min(5000)).unwrap_or(0);
+        let sbom_id: i64 = sqlx::query_scalar(
+            "INSERT INTO image_sboms (image_id, format, spec_version, component_count, raw_sbom, updated_at)
+             VALUES ($1, $2, $3, $4, $5, NOW())
+             ON CONFLICT (image_id) DO UPDATE
+             SET format = EXCLUDED.format,
+                 spec_version = EXCLUDED.spec_version,
+                 component_count = EXCLUDED.component_count,
+                 raw_sbom = EXCLUDED.raw_sbom,
+                 updated_at = NOW()
+             RETURNING id",
+        )
+        .bind(image_id)
+        .bind(&sbom.format)
+        .bind(&sbom.spec_version)
+        .bind(comp_count)
+        .bind(&sbom.raw_sbom)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM image_sbom_components WHERE image_id = $1")
+            .bind(image_id)
+            .execute(&mut *tx)
+            .await?;
+
+        for comp in sbom.components.iter().take(5000) {
+            sqlx::query(
+                "INSERT INTO image_sbom_components (image_id, sbom_id, name, version, purl, component_type, license)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(image_id)
+            .bind(sbom_id)
+            .bind(&comp.name)
+            .bind(&comp.version)
+            .bind(&comp.purl)
+            .bind(&comp.component_type)
+            .bind(&comp.license)
+            .execute(&mut *tx)
+            .await?;
+            sbom_components_stored += 1;
+        }
+    }
+
     tx.commit().await?;
     Ok(Json(json!({
         "completed": true,
         "imageId": image_id,
         "scanResultId": scan_result_id,
-        "issuesStored": body.issues.len()
+        "issuesStored": body.issues.len(),
+        "sbomComponentsStored": sbom_components_stored
     })))
 }
 
@@ -360,9 +446,12 @@ async fn list_cluster_images(
     Path(cluster_id): Path<i64>,
 ) -> AppResult<Json<Vec<Value>>> {
     let rows = sqlx::query(
-        "SELECT id, url, name, tag, docker_image_id, running_in_cluster, scan_queued,
-                critical_issues, major_issues, medium_issues, low_issues, negligible_issues, last_scanned
-         FROM images WHERE cluster_id = $1 AND deleted_at IS NULL ORDER BY id DESC LIMIT 200",
+        "SELECT i.id, i.url, i.name, i.tag, i.docker_image_id, i.running_in_cluster, i.scan_queued,
+                i.critical_issues, i.major_issues, i.medium_issues, i.low_issues, i.negligible_issues, i.last_scanned,
+                COALESCE(s.component_count, 0) AS sbom_component_count
+         FROM images i
+         LEFT JOIN image_sboms s ON s.image_id = i.id
+         WHERE i.cluster_id = $1 AND i.deleted_at IS NULL ORDER BY i.id DESC LIMIT 200",
     )
     .bind(cluster_id)
     .fetch_all(&state.db)
@@ -383,6 +472,7 @@ async fn list_cluster_images(
             "lowIssues": r.try_get::<i32, _>("low_issues")?,
             "negligibleIssues": r.try_get::<i32, _>("negligible_issues")?,
             "lastScanned": r.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_scanned")?,
+            "sbomComponentCount": r.try_get::<i32, _>("sbom_component_count")?,
         }));
     }
     Ok(Json(out))
@@ -473,9 +563,13 @@ async fn get_image_scan_detail(
     Path((cluster_id, image_id)): Path<(i64, i64)>,
 ) -> AppResult<Json<Value>> {
     let r = sqlx::query(
-        "SELECT id, url, name, tag, docker_image_id, running_in_cluster, scan_queued,
-                critical_issues, major_issues, medium_issues, low_issues, negligible_issues, summary, last_scanned
-         FROM images WHERE id = $1 AND cluster_id = $2 AND deleted_at IS NULL",
+        "SELECT i.id, i.url, i.name, i.tag, i.docker_image_id, i.running_in_cluster, i.scan_queued,
+                i.critical_issues, i.major_issues, i.medium_issues, i.low_issues, i.negligible_issues, i.summary, i.last_scanned,
+                COALESCE(s.component_count, 0) AS sbom_component_count,
+                COALESCE(s.spec_version, '') AS sbom_spec_version
+         FROM images i
+         LEFT JOIN image_sboms s ON s.image_id = i.id
+         WHERE i.id = $1 AND i.cluster_id = $2 AND i.deleted_at IS NULL",
     )
     .bind(image_id)
     .bind(cluster_id)
@@ -526,8 +620,183 @@ async fn get_image_scan_detail(
         "negligibleIssues": r.try_get::<i32, _>("negligible_issues")?,
         "summary": r.try_get::<String, _>("summary")?,
         "lastScanned": r.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_scanned")?,
+        "sbomComponentCount": r.try_get::<i32, _>("sbom_component_count")?,
+        "sbomSpecVersion": r.try_get::<String, _>("sbom_spec_version")?,
         "scanResults": results
     })))
+}
+
+/// Cross-cluster CycloneDX SBOM package search ("Where is package X running?").
+async fn search_sbom_packages(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(q): Query<SbomSearchQuery>,
+) -> AppResult<Json<Value>> {
+    user.require_human()?;
+    let pkg = q.package.trim();
+    if pkg.is_empty() {
+        return Err(AppError::BadRequest(
+            "package query parameter is required".into(),
+        ));
+    }
+
+    // Primary query hits idx_sbom_components_name_ver on LOWER(name)
+    let mut rows = sqlx::query(
+        "SELECT c.name AS pkg_name, c.version, c.purl, c.component_type, c.license,
+                s.spec_version,
+                i.id AS image_id, i.cluster_id, i.url, i.name AS image_name, i.tag, i.running_in_cluster,
+                cl.name AS cluster_name,
+                COALESCE(ARRAY_AGG(DISTINCT kp.namespace || '/' || kp.name) FILTER (WHERE kp.id IS NOT NULL), ARRAY[]::TEXT[]) AS pods
+         FROM image_sbom_components c
+         JOIN image_sboms s ON s.id = c.sbom_id
+         JOIN images i ON i.id = c.image_id AND i.deleted_at IS NULL
+         JOIN clusters cl ON cl.id = i.cluster_id AND cl.deleted_at IS NULL
+         LEFT JOIN pod_images pi ON pi.image_id = i.id
+         LEFT JOIN kubernetes_pods kp ON kp.id = pi.pod_id
+         WHERE LOWER(c.name) = LOWER($1)
+           AND ($2::BIGINT IS NULL OR i.cluster_id = $2)
+           AND (NOT $3 OR i.running_in_cluster = TRUE)
+         GROUP BY c.id, s.spec_version, i.id, cl.name
+         ORDER BY i.running_in_cluster DESC, cl.name, i.name, c.version
+         LIMIT 500",
+    )
+    .bind(pkg)
+    .bind(q.cluster_id)
+    .bind(q.running_only)
+    .fetch_all(&state.db)
+    .await?;
+
+    // Fallback partial match if exact name returned no rows (e.g. searching "ssl" -> "openssl" / "libssl3")
+    if rows.is_empty() {
+        let like_pattern = format!("%{}%", pkg.to_lowercase());
+        rows = sqlx::query(
+            "SELECT c.name AS pkg_name, c.version, c.purl, c.component_type, c.license,
+                    s.spec_version,
+                    i.id AS image_id, i.cluster_id, i.url, i.name AS image_name, i.tag, i.running_in_cluster,
+                    cl.name AS cluster_name,
+                    COALESCE(ARRAY_AGG(DISTINCT kp.namespace || '/' || kp.name) FILTER (WHERE kp.id IS NOT NULL), ARRAY[]::TEXT[]) AS pods
+             FROM image_sbom_components c
+             JOIN image_sboms s ON s.id = c.sbom_id
+             JOIN images i ON i.id = c.image_id AND i.deleted_at IS NULL
+             JOIN clusters cl ON cl.id = i.cluster_id AND cl.deleted_at IS NULL
+             LEFT JOIN pod_images pi ON pi.image_id = i.id
+             LEFT JOIN kubernetes_pods kp ON kp.id = pi.pod_id
+             WHERE LOWER(c.name) LIKE $1
+               AND ($2::BIGINT IS NULL OR i.cluster_id = $2)
+               AND (NOT $3 OR i.running_in_cluster = TRUE)
+             GROUP BY c.id, s.spec_version, i.id, cl.name
+             ORDER BY i.running_in_cluster DESC, cl.name, i.name, c.version
+             LIMIT 500",
+        )
+        .bind(&like_pattern)
+        .bind(q.cluster_id)
+        .bind(q.running_only)
+        .fetch_all(&state.db)
+        .await?;
+    }
+
+    let lt_ver = q
+        .lt_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut matches = Vec::with_capacity(rows.len());
+    for r in rows {
+        let installed: String = r.try_get("version")?;
+        if let Some(threshold) = lt_ver
+            && !version_is_less_than(&installed, threshold)
+        {
+            continue;
+        }
+        let url: String = r.try_get("url")?;
+        let img_name: String = r.try_get("image_name")?;
+        let tag: String = r.try_get("tag")?;
+        matches.push(json!({
+            "clusterId": r.try_get::<i64, _>("cluster_id")?,
+            "clusterName": r.try_get::<String, _>("cluster_name")?,
+            "imageId": r.try_get::<i64, _>("image_id")?,
+            "imageRef": format!("{url}/{img_name}:{tag}"),
+            "runningInCluster": r.try_get::<bool, _>("running_in_cluster")?,
+            "packageName": r.try_get::<String, _>("pkg_name")?,
+            "installedVersion": installed,
+            "purl": r.try_get::<String, _>("purl")?,
+            "componentType": r.try_get::<String, _>("component_type")?,
+            "license": r.try_get::<String, _>("license")?,
+            "specVersion": r.try_get::<String, _>("spec_version")?,
+            "pods": r.try_get::<Vec<String>, _>("pods")?,
+        }));
+    }
+
+    Ok(Json(json!({
+        "query": {
+            "package": pkg,
+            "ltVersion": lt_ver,
+            "clusterId": q.cluster_id,
+            "runningOnly": q.running_only,
+        },
+        "totalMatches": matches.len(),
+        "matches": matches,
+    })))
+}
+
+/// Returns or downloads the stored CycloneDX SBOM JSON for a specific container image.
+async fn get_image_sbom(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((cluster_id, image_id)): Path<(i64, i64)>,
+    Query(q): Query<SbomDownloadQuery>,
+) -> AppResult<impl IntoResponse> {
+    user.require_human()?;
+    let row = sqlx::query(
+        "SELECT s.format, s.spec_version, s.component_count, s.raw_sbom, s.updated_at,
+                i.url, i.name, i.tag
+         FROM image_sboms s
+         JOIN images i ON i.id = s.image_id
+         WHERE s.image_id = $1 AND i.cluster_id = $2 AND i.deleted_at IS NULL",
+    )
+    .bind(image_id)
+    .bind(cluster_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("SBOM not yet captured for this image".into()))?;
+
+    let raw_sbom: Value = row.try_get("raw_sbom")?;
+    let is_download = matches!(q.download.as_deref(), Some("1" | "true"));
+    if is_download {
+        let body = serde_json::to_string_pretty(&raw_sbom)
+            .map_err(|e| AppError::Internal(format!("SBOM serialize error: {e}")))?;
+        let filename = format!("attachment; filename=\"sbom-image-{image_id}.cdx.json\"");
+        return Ok((
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/vnd.cyclonedx+json".to_string(),
+                ),
+                (header::CONTENT_DISPOSITION, filename),
+            ],
+            body,
+        )
+            .into_response());
+    }
+
+    let image_ref = format!(
+        "{}/{}:{}",
+        row.try_get::<String, _>("url")?,
+        row.try_get::<String, _>("name")?,
+        row.try_get::<String, _>("tag")?,
+    );
+    Ok(Json(json!({
+        "imageId": image_id,
+        "clusterId": cluster_id,
+        "imageRef": image_ref,
+        "format": row.try_get::<String, _>("format")?,
+        "specVersion": row.try_get::<String, _>("spec_version")?,
+        "componentCount": row.try_get::<i32, _>("component_count")?,
+        "updatedAt": row.try_get::<chrono::DateTime<chrono::Utc>, _>("updated_at")?,
+        "bom": raw_sbom,
+    }))
+    .into_response())
 }
 
 async fn list_scan_issues(
@@ -1292,6 +1561,11 @@ pub fn router() -> Router<AppState> {
             "/api/clusters/{clusterId}/images/{imageId}/rescan",
             post(trigger_image_rescan),
         )
+        .route(
+            "/api/clusters/{clusterId}/images/{imageId}/sbom",
+            get(get_image_sbom),
+        )
+        .route("/api/sbom/search", get(search_sbom_packages))
         .route(
             "/api/images/scan/issues/{imageResultsId}",
             get(list_scan_issues),

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Multi-Version Kubernetes Automated Test Matrix (K8s 1.34, 1.35, 1.36, 1.37, 1.38)
+# Multi-Version Kubernetes Automated Test Matrix (Last 8 versions: K8s 1.31 through 1.38)
 # Runs Unit/Schema (kubeconform), Live K8s Integration (k8s_integration.rs), and Playwright E2E.
 # Auto-detects Docker Engine CE (WSL2/Linux) or Podman.
 
-VERSIONS="${VERSIONS:-1.34,1.35,1.36,1.37,1.38}"
+VERSIONS="${VERSIONS:-1.31,1.32,1.33,1.34,1.35,1.36,1.37,1.38}"
 TIERS="${TIERS:-unit,integration,e2e}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REWRITE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -33,6 +33,7 @@ for ver in "${VER_LIST[@]}"; do
     helm template m9sweeper "${REWRITE_ROOT}/charts/m9sweeper" \
       --kube-version "${ver}.0" \
       --set dash.validatingWebhook.enabled=true \
+      --set dash.falco.bulkhead=true \
       --set trivyK8s.enabled=true | \
       kubeconform -strict -kubernetes-version "${ver}.0" -ignore-missing-schemas -summary
   fi

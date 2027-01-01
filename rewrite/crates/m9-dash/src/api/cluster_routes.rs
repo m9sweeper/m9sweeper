@@ -1116,6 +1116,83 @@ async fn cluster_health_probes(
     })))
 }
 
+/// Returns Kubernetes RBAC (cluster-admin / wildcard `*`) and Pod Security Admission (PSA) posture findings.
+async fn get_cluster_posture_audit(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(cluster_id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    user.require_human()?;
+    let cluster_name: String =
+        sqlx::query_scalar("SELECT name FROM clusters WHERE id = $1 AND deleted_at IS NULL")
+            .bind(cluster_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| AppError::NotFound("cluster not found".into()))?;
+
+    let rows = sqlx::query(
+        "SELECT id, category, severity, resource_kind, resource_name, namespace, message, remediation, created_at
+         FROM cluster_posture_findings
+         WHERE cluster_id = $1
+         ORDER BY CASE severity WHEN 'CRITICAL' THEN 1 WHEN 'HIGH' THEN 2 WHEN 'MEDIUM' THEN 3 ELSE 4 END,
+                  category, resource_name
+         LIMIT 500",
+    )
+    .bind(cluster_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut rbac_count: usize = 0;
+    let mut psa_count: usize = 0;
+    let mut critical_count: usize = 0;
+    let mut high_count: usize = 0;
+    let mut medium_count: usize = 0;
+    let mut low_count: usize = 0;
+    let mut findings = Vec::with_capacity(rows.len());
+
+    for r in rows {
+        let cat: String = r.try_get("category")?;
+        let sev: String = r.try_get("severity")?;
+        match cat.as_str() {
+            "rbac" => rbac_count += 1,
+            "psa" => psa_count += 1,
+            _ => {}
+        }
+        match sev.as_str() {
+            "CRITICAL" => critical_count += 1,
+            "HIGH" => high_count += 1,
+            "MEDIUM" => medium_count += 1,
+            _ => low_count += 1,
+        }
+        findings.push(json!({
+            "id": r.try_get::<i64, _>("id")?,
+            "category": cat,
+            "severity": sev,
+            "resourceKind": r.try_get::<String, _>("resource_kind")?,
+            "resourceName": r.try_get::<String, _>("resource_name")?,
+            "namespace": r.try_get::<String, _>("namespace")?,
+            "message": r.try_get::<String, _>("message")?,
+            "remediation": r.try_get::<String, _>("remediation")?,
+            "createdAt": r.try_get::<chrono::DateTime<chrono::Utc>, _>("created_at")?,
+        }));
+    }
+
+    Ok(Json(json!({
+        "clusterId": cluster_id,
+        "clusterName": cluster_name,
+        "summary": {
+            "total": findings.len(),
+            "rbacCount": rbac_count,
+            "psaCount": psa_count,
+            "criticalCount": critical_count,
+            "highCount": high_count,
+            "mediumCount": medium_count,
+            "lowCount": low_count,
+        },
+        "findings": findings,
+    })))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(
@@ -1164,6 +1241,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/clusters/{clusterId}/health-probes",
             get(cluster_health_probes),
+        )
+        .route(
+            "/api/clusters/{clusterId}/posture-audit",
+            get(get_cluster_posture_audit),
         )
         .route(
             "/api/clusters/{clusterId}/validation",

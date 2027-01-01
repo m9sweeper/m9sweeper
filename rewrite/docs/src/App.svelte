@@ -25,7 +25,7 @@
 	<header class="navbar bg-base-100 border-b border-base-300 px-4">
 		<div class="flex-1 gap-3">
 			<span class="font-bold text-lg">m9sweeper v2 Docs</span>
-			<span class="badge badge-primary badge-sm">K8s 1.34–1.38</span>
+			<span class="badge badge-primary badge-sm">K8s 1.31–1.38</span>
 			<span class="badge badge-outline badge-sm">{DOC_GUIDES.length} Guides</span>
 		</div>
 		<div class="flex-none gap-2">

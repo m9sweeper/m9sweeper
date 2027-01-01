@@ -330,7 +330,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_containers_init_and_ephemeral_across_k8s_1_34_to_1_38() {
+    fn extracts_containers_init_and_ephemeral_across_k8s_1_31_to_1_38() {
         // Includes K8s 1.38 pod-level resource budgets alongside containers/init/ephemeral
         let pod_v1_38 = serde_json::json!({
             "apiVersion": "v1",
