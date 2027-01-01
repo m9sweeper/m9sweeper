@@ -81,11 +81,11 @@ jobs:
             linker_bin: aarch64-linux-gnu-gcc
             linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: 'npm'
@@ -190,7 +190,7 @@ jobs:
             echo "$DIGEST" > "/tmp/rel-out/digests/${img}-${{ matrix.arch }}.digest"
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-arch-${{ matrix.arch }}
           path: /tmp/rel-out/
@@ -212,7 +212,7 @@ jobs:
       dash_digest: ${{ steps.merge.outputs.dash_digest }}
       trawler_digest: ${{ steps.merge.outputs.trawler_digest }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-arch-*
           merge-multiple: true
@@ -268,12 +268,12 @@ jobs:
       contents: write
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.tag }}
           path: src
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: gh-pages
           path: gh-pages
@@ -305,7 +305,7 @@ jobs:
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           helm push "/tmp/helm-out/m9sweeper-${VER}.tgz" oci://ghcr.io/m9sweeper/charts
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: helm-chart-package
           path: /tmp/helm-out/*.tgz
@@ -323,11 +323,11 @@ jobs:
       matrix:
         k8s: ['1.31', '1.32', '1.33', '1.34', '1.35', '1.36', '1.37', '1.38']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: 'npm'
@@ -373,12 +373,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: helm-chart-package
           path: /tmp/gh-release
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-arch-*
           merge-multiple: true
