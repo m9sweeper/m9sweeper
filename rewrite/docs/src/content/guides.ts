@@ -12,153 +12,272 @@ export const DOC_GUIDES: DocGuide[] = [
 		category: 'Overview',
 		title: 'm9sweeper v2 Overview',
 		summary: 'Zero-bloat Kubernetes security platform in Rust + Pure Svelte 5 + DaisyUI v5 for K8s 1.34–1.38.',
-		body: 'm9sweeper v2 unifies Trivy image scanning, Validating Admission Webhooks (v1), OPA Gatekeeper v3.24+ (Rego v1), native pure-Rust Kubesec scoring, Falco v0.45+ runtime IDS, kube-bench CIS benchmarks, and trivy-k8s Cluster Pentesting into a single low-memory Rust control plane (`m9-dash`) and tri-mode scanner (`m9-trawler`).'
+		body: `m9sweeper v2 unifies Trivy image scanning, native Rustls HTTPS Validating Admission Webhooks (AdmissionReview v1), OPA Gatekeeper v3 (Rego v1), native pure-Rust Kubesec scoring, Falco runtime IDS (with optional bulkhead isolation), kube-bench CIS benchmarks, and trivy-k8s Cluster Pentesting into a single low-memory Rust control plane (m9-dash, ~18.3 MB distroless image) and tri-mode scanner (m9-trawler).
+
+All workloads run under Kubernetes Pod Security Standards "restricted" (runAsNonRoot, readOnlyRootFilesystem, seccompProfile: RuntimeDefault, capabilities drop ALL) with zero runtime npm dependencies and audited pure-Rust cryptography (zero OpenSSL).`
 	},
 	{
 		id: 'easy-install',
 		category: 'Getting Started',
 		title: 'Easy Install (Helm 3)',
 		summary: 'Install m9sweeper v2 on Kubernetes 1.34–1.38 in one Helm command.',
-		body: 'helm upgrade --install m9sweeper ./charts/m9sweeper -n m9sweeper-system --create-namespace --set global.encryptionKey=$(openssl rand -hex 32)'
+		body: `Create a PSS-restricted namespace and install with bundled PostgreSQL 19, native HTTPS Validating Webhook, Falco Bulkhead, and scheduled trivy-k8s pentesting:
+
+kubectl create namespace m9sweeper-system
+kubectl label namespace m9sweeper-system pod-security.kubernetes.io/enforce=restricted
+
+helm upgrade --install m9sweeper ./charts/m9sweeper -n m9sweeper-system \\
+  --set global.encryptionKey=$(openssl rand -hex 32) \\
+  --set global.apiKey=m9s_trawler.$(openssl rand -hex 16) \\
+  --set dash.validatingWebhook.enabled=true \\
+  --set dash.falco.bulkhead=true \\
+  --set trivyK8s.enabled=true
+
+The initContainer automatically runs "m9-dash cli bootstrap" to apply all 46 tables + 0002_query_indexes.sql, seed the default SuperAdmin, default cluster, registries, and Trawler API key.`
 	},
 	{
 		id: 'advanced-install',
 		category: 'Getting Started',
 		title: 'Advanced Install (TLS, Ingress, Gateway API, Istio, Bulkhead)',
-		summary: 'Production Helm configuration: zero-config lookup TLS vs cert-manager, Gateway API HTTPRoute, Falco bulkhead, SMTP/SendGrid.',
-		body: 'Configure `dash.validatingWebhook.certManager.enabled=true` for cert-manager or leave `false` for zero-config Helm `genSignedCert` + `lookup`. Enable `dash.gatewayApi.enabled=true` for Kubernetes Gateway API v1 `HTTPRoute`, or `dash.falco.bulkhead=true` to isolate Falco ingestion (`M9_SERVER_MODE=falco-only`).'
+		summary: 'Production Helm configuration: native Rustls HTTPS webhook TLS, cert-manager, Gateway API HTTPRoute, Falco bulkhead, SMTP/SendGrid.',
+		body: `Admission Webhook TLS:
+• Zero-config mode (default): Helm generates a CA + leaf cert via genSignedCert/lookup in Secret "<release>-webhook-tls", mounts it at /etc/m9-tls, and starts m9-dash's native tokio-rustls HTTPS listener on port 8443 (Service port 443).
+• cert-manager mode: Set dash.validatingWebhook.certManager.enabled=true to inject caBundle via cert-manager.io/inject-ca-from.
+
+Ingress & Service Mesh:
+• Enable dash.ingress.enabled=true for Ingress v1 or dash.gatewayApi.enabled=true for Gateway API v1 HTTPRoute.
+• Enable dash.istio.enabled=true for Istio PeerAuthentication / mTLS support.
+
+Falco Bulkhead Isolation:
+• Enable dash.falco.bulkhead=true to deploy a dedicated "<release>-dash-falco" Deployment + Service running M9_SERVER_MODE=falco-only. Only /api/falco/* and /api/health are exposed; control-plane endpoints return 404.`
 	},
 	{
 		id: 'image-scanning',
 		category: 'Image Scanning',
 		title: 'Automated Trivy Image Scanning',
-		summary: 'PostgreSQL SKIP LOCKED job queue + persistent Trivy DB TTL cache.',
-		body: 'm9-dash enqueues image scan jobs into PostgreSQL `scan_jobs` (eliminating RabbitMQ). `m9-trawler listen` claims jobs atomically with `FOR UPDATE SKIP LOCKED`, sends 30s heartbeats, and skips redundant Trivy DB downloads within `M9_TRIVY_DB_TTL_HOURS`.'
+		summary: 'PostgreSQL SKIP LOCKED job queue, persistent Trivy DB TTL cache, bulk Scan All, and CVE CSV export.',
+		body: `m9-dash enqueues image scan jobs into PostgreSQL scan_jobs (eliminating RabbitMQ). m9-trawler listen claims jobs atomically with FOR UPDATE SKIP LOCKED, sends 30s lease heartbeats, and skips redundant Trivy DB downloads within M9_TRIVY_DB_TTL_HOURS.
+
+Inside PSS-restricted pods (readOnlyRootFilesystem: true), m9-trawler executes Trivy with current_dir, TMPDIR, and HOME directed to the writable /tmp/trivy-cache emptyDir.
+
+In the Cluster → Images tab:
+• Queue single images (+ Queue Scan), rescan individual images, or trigger bulk "Scan All" (POST /api/clusters/{clusterId}/images/scan-all).
+• Click "Inspect" on any image to view individual persisted CVEs (image_scan_results_issues) with package, installed version, fixed version, and one-click Export CVEs CSV (/api/images/scan/issues/{id}/download).`
 	},
 	{
 		id: 'cicd-pipelines',
 		category: 'Image Scanning',
 		title: 'Scanning in CI/CD Pipelines',
 		summary: 'Gate GitHub Actions, GitLab CI, and Jenkins builds with m9-trawler scan.',
-		body: 'Run `m9-trawler scan --url https://m9.example.com --api-key $M9_API_KEY --cluster-name prod --image-url ghcr.io/org/app:sha`. Exit codes: `0` (compliant), `2` (non-compliant — fail build), `1` (runtime error).'
+		body: `Run m9-trawler scan in your build pipeline:
+
+m9-trawler scan --url https://m9.example.com --api-key $M9_API_KEY --cluster-name prod --image-url ghcr.io/org/app:sha
+
+Exit codes:
+• 0 — Compliant with cluster policies
+• 2 — Non-compliant (fail CI/CD build)
+• 1 — Runtime or connectivity error`
 	},
 	{
 		id: 'policies',
 		category: 'Image Scanning',
-		title: 'Policies & 10-Threshold Scanners',
-		summary: 'Configure fixable/unfixable severity thresholds, grace periods, and Automatic Temporary Exceptions.',
-		body: 'Policies evaluate Trivy findings with strict `count <= limit` boundary semantics. Enabling `tempExceptionEnabled` automatically creates time-bounded temporary exceptions for newly discovered CVEs on running workloads and alerts admins.'
+		title: 'Policies & Standalone Scanners CRUD',
+		summary: 'Configure 10-threshold fixable/unfixable severity limits, grace periods, Automatic Temporary Exceptions, and Scanners.',
+		body: `Policies evaluate Trivy findings with strict count <= limit boundary semantics across 10 severity buckets (fixable/unfixable Critical, Major, Medium, Low, Negligible).
+
+Enabling tempExceptionEnabled automatically creates time-bounded temporary exceptions for newly discovered CVEs on running workloads and alerts admins.
+
+Manage scanners either inline on a policy or via the standalone Scanners REST API:
+• GET/POST /api/scanners
+• GET /api/scanners/policy/{policyId}
+• PUT/DELETE /api/scanners/{id}`
 	},
 	{
 		id: 'webhook-enforcement',
 		category: 'Image Scanning',
-		title: 'Validating Admission Webhook (v1)',
-		summary: 'Inspect containers, initContainers, and ephemeralContainers at Pod admission time.',
-		body: 'POST `/api/clusters/{clusterId}/validation` evaluates `AdmissionReview` `v1` in under 50ms p99 without blocking on Trivy. Unscanned images are queued at priority 10 and blocked (or allowed when `ADMISSION_CONTROLLER_DEFAULT_ACTION=allow`).'
+		title: 'Validating Admission Webhook (v1 over Native Rustls HTTPS)',
+		summary: 'Inspect containers, initContainers, and ephemeralContainers at Pod admission time and block unscanned or non-compliant workloads.',
+		body: `POST /api/clusters/{clusterId}/validation (served over native Rustls HTTPS on Service port 443 -> container port 8443) evaluates Kubernetes AdmissionReview v1 in under 50ms p99 without blocking on Trivy.
+
+When enforcement is enabled for a cluster (Cluster → Info → Validating Admission Webhook):
+• Unscanned images are queued at priority 10 and blocked with HTTP 403 ("Blocked by m9sweeper: ... unscanned image(s)").
+• Scanned non-compliant images (critical_issues > 0 without an active policy exception) are blocked with HTTP 403 ("Blocked by m9sweeper: ... non-compliant image(s)").
+• Every block is automatically recorded in cluster_events (type: admission_deny) and visible on the Cluster Summary tab.
+• Set ADMISSION_CONTROLLER_DEFAULT_ACTION=allow or deny to control fail-open vs fail-closed behavior if cluster lookup fails.`
 	},
 	{
 		id: 'exceptions',
 		category: 'Image Scanning',
 		title: 'Policy, Override & Gatekeeper Exceptions',
-		summary: '5-tier precedence including Override severity downgrade (`altSeverity`) and READ_ONLY request review.',
-		body: 'Exceptions support `policy`, `override` (re-classifies CVE severity via `altSeverity` before threshold bucketing), and `gatekeeper` types. `READ_ONLY` users can submit exception requests which are strictly forced to `status=review` server-side.'
+		summary: '5-tier precedence including Override severity downgrade (altSeverity), comments, and READ_ONLY request review.',
+		body: `Exceptions support policy, override (re-classifies CVE severity via altSeverity before threshold bucketing), and gatekeeper types.
+
+Workflow & RBAC:
+• READ_ONLY users can submit exception requests which are strictly forced to status=review server-side.
+• ADMIN / SUPER_ADMIN users can approve/update/deactivate exceptions from Organization → Exceptions.
+• All roles can collaborate via per-exception audit Comments (/api/comments/exception/{exceptionId}).
+• Expired active exceptions are automatically transitioned to inactive by "m9-dash cli sync:exception-status".`
 	},
 	{
 		id: 'gatekeeper-start',
 		category: 'OPA Gatekeeper',
-		title: 'Gatekeeper v3.24+ (Rego v1)',
-		summary: 'Native `templates.gatekeeper.sh/v1` discovery and embedded Rego v1 blueprints.',
-		body: 'm9sweeper v2 ships embedded Gatekeeper v1 blueprints (`k8srequiredlabels`, `k8sallowedrepos`, `k8sdisallowedtags`, `k8scontainerlimits`, `k8spspprivilegedcontainer`) compiled into `m9-dash` and renders constraint schemas with a zero-dependency `JsonSchemaForm`.'
+		title: 'Gatekeeper v3 (Rego v1 targets[].code)',
+		summary: 'Native templates.gatekeeper.sh/v1 discovery, embedded Rego v1 blueprints, and live ConstraintTemplate/Constraint CRUD.',
+		body: `m9sweeper v2 automatically discovers templates.gatekeeper.sh/v1 (falling back to v1beta1) via GET /api/clusters/{clusterId}/gatekeeper and displays live installation status and active deployed templates.
+
+All 5 embedded blueprints (k8srequiredlabels, k8sallowedrepos, k8sdisallowedtags, k8scontainerlimits, k8spspprivilegedcontainer) use Gatekeeper v3's official targets[].code format (engine: Rego, source.version: "v1") and compile cleanly on modern OPA Gatekeeper.
+
+From Cluster → Gatekeeper:
+• Click "Deploy Template to Cluster" on any blueprint (POST /api/clusters/{id}/gatekeeper/constraint-templates) or delete deployed templates (DELETE .../constraint-templates/{name}).
+• Create constraints with custom name, enforcementAction (dryrun, warn, or deny), and dynamic JSON Schema parameters (POST .../constraints), or list/delete existing constraints (GET/DELETE .../constraints/{name}).`
 	},
 	{
 		id: 'gatekeeper-exceptions',
 		category: 'OPA Gatekeeper',
 		title: 'Gatekeeper Exceptions & Pod Compliance',
 		summary: 'Safe JSON-escaped Rego exception patching and per-pod violation drill-down.',
-		body: 'Gatekeeper exceptions are serialized via `serde_json::to_string` before injection into Rego v1 blocks, preventing Rego injection attacks.'
+		body: `Gatekeeper exceptions are serialized via serde_json::to_string before injection into Rego v1 blocks, preventing Rego injection attacks. Only ADMIN and SUPER_ADMIN roles can create or delete Gatekeeper templates and constraints.`
 	},
 	{
 		id: 'kubesec',
 		category: 'Security Tools',
 		title: 'Native Rust Kubesec Scoring',
 		summary: 'In-process Pod/Deployment security scoring with zero external sidecar.',
-		body: 'POST `/api/kubesec` and `/api/kubesec/{clusterId}` score Kubernetes YAML/JSON manifests in-process via `m9_shared::kubesec`, checking `privileged`, `hostNetwork`, `hostPID`, `docker.sock`, `CAP_SYS_ADMIN`, `runAsNonRoot`, `readOnlyRootFilesystem`, `seccompProfile`, and resource limits.'
+		body: `POST /api/kubesec and POST /api/kubesec/{clusterId} score Kubernetes YAML/JSON manifests in-process via m9_shared::kubesec, checking privileged, hostNetwork, hostPID, docker.sock, CAP_SYS_ADMIN, runAsNonRoot, readOnlyRootFilesystem, seccompProfile, and resource limits.
+
+The Cluster → Kubesec tab includes one-click Hardened vs Privileged sample manifests and full Critical, Recommendations (Advise), and Passed Controls breakdown tables.`
 	},
 	{
 		id: 'kube-bench',
 		category: 'Security Tools',
 		title: 'CIS Benchmarks (kube-bench)',
 		summary: 'Ingest and track CIS Kubernetes Benchmark v0.17+ reports for EKS, AKS, GKE, ACK, Master, and Node.',
-		body: 'POST `/api/kube-bench/{clusterId}` parses both legacy array and `{ Controls, Totals }` v0.17+ JSON payloads and updates Prometheus CIS gauges.'
+		body: `POST /api/kube-bench/{clusterId} (authenticated with a KUBE_BENCH or SUPER_ADMIN API key) parses both legacy array and { Controls, Totals } v0.17+ JSON payloads, persists results in kube_bench, and updates Prometheus CIS gauges.`
 	},
 	{
 		id: 'cluster-pentest',
 		category: 'Security Tools',
 		title: 'Cluster Pentest (trivy k8s + kube-hunter compat)',
-		summary: 'Scheduled `m9-trawler k8s-scan` CronJob replacing archived kube-hunter.',
-		body: 'Deploy `trivyK8s.enabled=true` in Helm to run `m9-trawler k8s-scan` on a schedule. `POST /api/cluster-pentest/{clusterId}` and legacy `/api/kubehunter/hunter/{clusterId}` normalize both `trivy k8s` and legacy `kube-hunter` JSON.'
+		summary: 'Scheduled m9-trawler k8s-scan CronJob replacing archived kube-hunter.',
+		body: `Deploy trivyK8s.enabled=true in Helm to run m9-trawler k8s-scan on a schedule (default "0 2 * * *"). POST /api/cluster-pentest/{clusterId} and legacy /api/kubehunter/hunter/{clusterId} normalize both trivy k8s and legacy kube-hunter JSON reports.`
 	},
 	{
 		id: 'falco',
 		category: 'Security Tools',
-		title: 'Falco v0.45+ Runtime Security',
-		summary: 'SHA-256 anomaly signatures, ignore/silence rules, CSV exports for READ_ONLY, and bulkhead isolation.',
-		body: 'Ingest Falcosidekick webhooks at `POST /api/falco/{clusterId}/create`. Configure org-wide `ignore`/`silence`/`email` rules and per-cluster alert throttling.'
+		title: 'Project Falco Runtime Security & Bulkhead',
+		summary: 'Falcosidekick webhook ingestion, SHA-256 anomaly signatures, scoped ignore/silence rules, throttled SMTP alerts, and bulkhead isolation.',
+		body: `Webhook Ingestion:
+• Point Falcosidekick's webhook.address to:
+  POST https://<m9-dash-or-bulkhead>/api/falco/{clusterId}/create?key=<FALCO_API_KEY>
+• Events receive deterministic SHA-256 anomaly_signature and anomaly_signature_global hashes.
+
+Scoped Rules & Throttled Email Alerts:
+• Configure org-wide ignore (drop event), silence (store event, skip email), or email rules in Organization → Falco Rules, matched by rule name, optional image pattern, and cluster scope (falco_rules_cluster).
+• Configure per-cluster notification settings in Cluster → Falco: enable toggle, throttle window (anomalyFrequencyDays), recipients (allAdmin or custom emailList), and 6 severity toggles (Emergency, Alert, Critical, Error, Warning, Notice). Alert deduplication is tracked in falco_email.
+• Click "Inspect" on any event to view raw JSON plus Related Occurrences sharing the same anomaly signature, or export events as formula-safe CSV (/api/falco/download).`
 	},
 	{
 		id: 'reports',
 		category: 'Reporting & Audit',
-		title: '8 Vulnerability Reports & Security Audit Report',
-		summary: 'Streaming CSV exports, worst images, date diffs, and printable executive Security Audit Report.',
-		body: 'All 8 reports are available under `/api/reports/*` and the Cluster Workspace Reports tab, including `@media print` HTML Security Audit Reports accessible to `READ_ONLY`, `ADMIN`, and `SUPER_ADMIN`.'
+		title: '8 Vulnerability Reports & 5-Section Security Audit Report',
+		summary: 'Streaming CSV exports, worst images, historical trends, date diffs, and printable HTML/JSON Security Audit Report.',
+		body: `All 8 reports are available under /api/reports/* and the Cluster Workspace → Reports tab, including:
+• Vulnerability Export (+ CSV download)
+• Running Vulnerabilities (+ CSV download)
+• Historical Vulnerabilities Trend
+• Worst Images Ranking
+• Vulnerability Date Difference
+• 5-Section Printable Security Audit Report (GET /api/reports/security-audit-report?clusterId={id} for @media print HTML, or &format=json for machine-readable JSON) covering Image Vulnerability Summary, Top Vulnerable Images, Pod Compliance & Active Exceptions, CIS kube-bench Benchmark, and Falco Runtime + Cluster Pentest metrics.`
 	},
 	{
 		id: 'monitoring',
 		category: 'Monitoring & Alerting',
 		title: 'Prometheus Metrics (All 24 v1 Gauges)',
-		summary: 'Drop-in compatibility with existing Grafana dashboards and Prometheus alerts.',
-		body: '`GET /api/metrics/environment` exposes all 24 exact v1 gauges (`num_images_running`, `total_cves`, `num_critical_cves`, `kube_bench_passed_tests`, `kube_hunter_num_high_vulnerabilities`, `current_pod_compliance_percentage`, etc.) plus `/api/v1/metrics` for Rust HTTP & queue depth metrics.'
+		summary: 'Drop-in compatibility with existing Grafana dashboards and Prometheus alerts (with 30s TTL cache).',
+		body: `GET /api/metrics/environment exposes all 24 exact v1 gauges (num_images_running, total_cves, num_critical_cves, kube_bench_passed_tests, kube_hunter_num_high_vulnerabilities, current_pod_compliance_percentage, etc.) backed by a 30-second in-memory TTL cache to prevent DB scraping storms.
+
+GET /api/v1/metrics exposes Rust process metrics and PostgreSQL scan_jobs queue depth gauges.`
 	},
 	{
 		id: 'sso-oauth2',
 		category: 'Single Sign-On',
 		title: 'OAuth2 / OIDC (Google, Entra ID, Generic)',
-		summary: 'PKCE S256 login flow with `allowedUserDomains` enforcement and `READ_ONLY` auto-provisioning.',
-		body: 'Configure providers in Organization → SSO / LDAP. Client secrets are encrypted at rest with XChaCha20-Poly1305 and redacted on read (`"********"`).'
+		summary: 'PKCE S256 login flow with allowedUserDomains enforcement and READ_ONLY auto-provisioning.',
+		body: `Configure OAuth2 / OIDC providers in Organization → SSO / LDAP with Client ID, Client Secret, Authorization URI, Access Token URI, Scopes, and Allowed Domains.
+
+Client secrets are encrypted at rest with XChaCha20-Poly1305 and redacted on read ("********"). Existing secrets are preserved automatically when editing non-secret fields.`
 	},
 	{
 		id: 'sso-ldap',
 		category: 'Single Sign-On',
 		title: 'LDAP & Active Directory (14-Field Config)',
-		summary: 'Pure-Rust `ldap3` over `rustls` with strict group-overrides-default authority resolution.',
-		body: 'Matched LDAP group authorities override `defaultUserAuthority` even when lower. If no group matches and `defaultUserAuthority` is `NONE`, login is rejected with `403 Forbidden`.'
+		summary: 'Pure-Rust ldap3 over rustls with strict group-overrides-default authority resolution.',
+		body: `Configure all 14 LDAP / Active Directory fields in Organization → SSO / LDAP (LDAP URL, User Search Base, Username Attribute, Default User Authority, Admin Bind DN/Password, Group Search Base, ObjectClass, Member Attr, Auth Attr, and View-Only / Admin / SuperAdmin group mappings).
+
+Matched LDAP group authorities strictly override defaultUserAuthority even when lower. If no group matches and defaultUserAuthority is NONE, login is rejected with 403 Forbidden.`
 	},
 	{
 		id: 'dash-params',
 		category: 'Reference',
-		title: 'm9-dash Parameters & CLI Reference',
-		summary: 'Environment variables and `m9-dash cli` subcommands.',
-		body: 'Subcommands: `info`, `database:wait`, `database:migrate`, `users:init`, `cluster:seed`, `registries:init`, `cluster:sync`, `populate:kubernetes-history`, `sync:exception-status`, `retention:prune`, `demo:seed`.'
+		title: 'm9-dash Parameters, CLI & PostgreSQL 19 Indexes',
+		summary: 'Environment variables, m9-dash cli subcommands, and zero-seqscan PostgreSQL 19 schema.',
+		body: `CLI Subcommands (m9-dash cli <cmd>):
+• bootstrap (wait + migrate + users:init + cluster:seed + registries:init)
+• info, database:wait, database:migrate, users:init, cluster:seed, registries:init
+• cluster:sync, populate:kubernetes-history, sync:exception-status, retention:prune, demo:seed
+
+Key Environment Variables:
+• SERVER_HOST, SERVER_PORT (3000), SERVER_BASE_URL
+• TLS_PORT (8443), TLS_CERT_PATH, TLS_KEY_PATH (enables native Rustls HTTPS webhook listener)
+• M9_SERVER_MODE (full | falco-only), M9_CRON_ENABLED, ADMISSION_CONTROLLER_DEFAULT_ACTION (deny | allow)
+• DATABASE_URL or DATABASE_CONNECTION_{HOST,PORT,DATABASE,USERNAME,PASSWORD}
+• M9_ENCRYPTION_KEY, M9SWEEPER_API_KEY, SMTP_{HOST,PORT,USERNAME,PASSWORD,FROM}, SENDGRID_API_KEY
+
+Database Migrations:
+• 0001_initial_schema.sql (46 tables) + 0002_query_indexes.sql (15 hot-path indexes validated via live PostgreSQL 19 EXPLAIN tests so all 25 core queries hit indexes).`
 	},
 	{
 		id: 'trawler-params',
 		category: 'Reference',
 		title: 'm9-trawler Parameters & Cloud Registry Auth',
 		summary: 'Zero-shell Trivy execution with pure-Rust AWS ECR SigV4, GCR, AZCR, and Basic auth.',
-		body: 'Modes: `m9-trawler listen` (worker), `m9-trawler scan` (CI/CD), `m9-trawler k8s-scan` (cluster posture). Supports `M9_TRIVY_SERVER_URL`, `M9_TRIVY_DB_TTL_HOURS`, and `M9_PARALLEL_SCANNERS`.'
+		body: `Modes:
+• m9-trawler listen — Cluster worker claiming PostgreSQL SKIP LOCKED scan jobs over HTTP/HTTPS
+• m9-trawler scan — Standalone CI/CD pipeline scanner
+• m9-trawler k8s-scan — Scheduled cluster posture/pentest scanner via trivy k8s
+
+Environment Variables (both Helm M9_* and legacy M9SWEEPER_* names supported):
+• M9_DASH_URL / M9SWEEPER_URL
+• M9_API_KEY / M9SWEEPER_API_KEY
+• M9_TRIVY_CACHE_DIR / TRIVY_CACHE_DIR (default /tmp/trivy-cache)
+• M9_TRIVY_DB_TTL_HOURS / TRIVY_DB_TTL_HOURS (default 6)
+• M9_PARALLEL_SCANNERS / TRAWLER_PARALLEL_SCANNERS (default 2)
+• M9_TRIVY_SERVER_URL / TRIVY_SERVER_URL (optional remote Trivy server)`
 	},
 	{
 		id: 'api-docs',
 		category: 'Reference',
-		title: 'OpenAPI 3.1 Reference (`/doc/` & `/api/openapi.json`)',
+		title: 'OpenAPI 3.1 Reference (/doc/ & /api/openapi.json)',
 		summary: 'Embedded OpenAPI 3.1 schema served directly from m9-dash.',
-		body: 'Inspect the live machine-readable OpenAPI 3.1 specification at `/api/openapi.json` or open `/doc/`.'
+		body: `Inspect the live machine-readable OpenAPI 3.1 specification at /api/openapi.json or open /doc/ directly from your running m9-dash instance.`
 	},
 	{
 		id: 'testing-matrix',
 		category: 'Contributing',
 		title: 'Local WSL2 & Kubernetes 1.34–1.38 Test Matrix',
-		summary: 'Automated unit, SQLx Postgres 19, Playwright E2E, Helm kubeconform, and 5-version K8s matrix.',
-		body: 'Run `bash rewrite/scripts/bootstrap-wsl.sh` inside Ubuntu 24.04 WSL2, then `bash rewrite/tests/k8s-matrix/run-matrix.sh` to validate every Kubernetes release from `1.34` through `1.38`.'
+		summary: 'Automated Rust unit, PostgreSQL 19 EXPLAIN index, Playwright E2E, Helm kubeconform, and live k3d full-cluster verification.',
+		body: `1. Standalone Live Stack (Docker Compose Postgres 19 + Mailpit + OpenLDAP + Chromium):
+   bash rewrite/scripts/run-live-e2e.sh
+   Runs the 25-query PostgreSQL 19 EXPLAIN index verification test + 18 Playwright E2E tests.
+
+2. Live Multi-Version Kubernetes Cluster Matrix (k3d / rancher/k3s 1.34–1.37+):
+   VERSIONS=1.34,1.35,1.36,1.37 bash rewrite/scripts/run-k3s-e2e-matrix.sh
+   For each Kubernetes version, creates a fresh PSS-restricted cluster, deploys the Helm chart, and verifies:
+   • Live in-cluster cluster:sync
+   • Real kube-apiserver ValidatingWebhookConfiguration over native Rustls HTTPS blocking kubectl run
+   • Real in-cluster m9-trawler Trivy scan of alpine:3.21
+   • Real Falco Bulkhead isolation (404 on /api/clusters) & ?key= event ingestion
+   • Real OPA Gatekeeper Helm install, CRD discovery, Rego v1 ConstraintTemplate deploy, and Constraint CRUD
+   • Full 18-test Playwright Chromium E2E suite against the live in-cluster service`
 	}
 ];
