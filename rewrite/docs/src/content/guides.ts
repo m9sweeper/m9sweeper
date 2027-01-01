@@ -179,24 +179,27 @@ Scoped Rules & Throttled Email Alerts:
 	{
 		id: 'reports',
 		category: 'Reporting & Audit',
-		title: '8 Vulnerability Reports & 5-Section Security Audit Report',
-		summary: 'Streaming CSV exports, worst images, historical trends, date diffs, and printable HTML/JSON Security Audit Report.',
-		body: `All 8 reports are available under /api/reports/* and the Cluster Workspace → Reports tab, including:
+		title: 'Vulnerability Reports, Multi-Cluster Drift Diffs, SARIF 2.1.0 & Security Audit Report',
+		summary: 'Streaming CSV exports, worst images, historical trends, added/fixed remediation diffs, SARIF 2.1.0, and printable executive Security Audit Report.',
+		body: `All reports are available under /api/reports/* and the Cluster Workspace → Reports tab, including:
 • Vulnerability Export (+ CSV download)
 • Running Vulnerabilities (+ CSV download)
 • Historical Vulnerabilities Trend
 • Worst Images Ranking
-• Vulnerability Date Difference
-• 5-Section Printable Security Audit Report (GET /api/reports/security-audit-report?clusterId={id} for @media print HTML, or &format=json for machine-readable JSON) covering Image Vulnerability Summary, Top Vulnerable Images, Pod Compliance & Active Exceptions, CIS kube-bench Benchmark, and Falco Runtime + Cluster Pentest metrics.`
+• Multi-Cluster Live Drift & Remediation Diff (GET /api/reports/vulnerability-difference) — compares earliest vs latest scans per image to list newly added vs remediated/fixed CVEs plus multi-cluster posture drift comparison.
+• SARIF 2.1.0 Export (GET /api/reports/sarif?clusterId={id}) — ready for direct upload to GitHub Code Scanning and GitLab Security Dashboards.
+• 5-Section Printable Security Audit Report (GET /api/reports/security-audit-report?clusterId={id} for @media print HTML, or &format=json for machine-readable JSON).`
 	},
 	{
 		id: 'monitoring',
 		category: 'Monitoring & Alerting',
-		title: 'Prometheus Metrics (All 24 v1 Gauges)',
-		summary: 'Drop-in compatibility with existing Grafana dashboards and Prometheus alerts (with 30s TTL cache).',
+		title: 'Prometheus Metrics & Live Component Health Probes',
+		summary: 'All 24 v1 Prometheus gauges (30s TTL cache) plus real-time 6-component cluster setup health probes.',
 		body: `GET /api/metrics/environment exposes all 24 exact v1 gauges (num_images_running, total_cves, num_critical_cves, kube_bench_passed_tests, kube_hunter_num_high_vulnerabilities, current_pod_compliance_percentage, etc.) backed by a 30-second in-memory TTL cache to prevent DB scraping storms.
 
-GET /api/v1/metrics exposes Rust process metrics and PostgreSQL scan_jobs queue depth gauges.`
+GET /api/v1/metrics exposes Rust process metrics and PostgreSQL scan_jobs queue depth gauges.
+
+GET /api/clusters/{clusterId}/health-probes (shown in Cluster → Info) runs real-time readiness checks across Kubernetes API connectivity, Admission Webhook Rustls TLS, Trawler worker queue & last scan, OPA Gatekeeper CRD discovery, Project Falco 24h events, and CIS kube-bench / trivy-k8s freshness — alongside one-click copyable Helm install commands.`
 	},
 	{
 		id: 'sso-oauth2',

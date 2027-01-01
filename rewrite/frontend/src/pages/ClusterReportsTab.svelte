@@ -30,6 +30,10 @@
 	let startDate = $state(new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10));
 	let endDate = $state(new Date().toISOString().slice(0, 10));
 	let diffTotals = $derived((diffSummary?.currentTotals ?? {}) as Record<string, number>);
+	let diffAdded = $derived((diffSummary?.added ?? []) as Array<Record<string, unknown>>);
+	let diffFixed = $derived((diffSummary?.fixed ?? []) as Array<Record<string, unknown>>);
+	let diffPersisted = $derived(Number(diffSummary?.persistedCount ?? 0));
+	let clusterDrift = $derived((diffSummary?.clusterDrift ?? []) as Array<Record<string, unknown>>);
 
 	let vizTotals = $derived.by(() => {
 		let crit = 0,
@@ -97,12 +101,21 @@
 			{/each}
 		</div>
 		{#if activeReport !== 'security-audit-report'}
-			<a
-				href={`/api/reports/vulnerability-export/download?clusterId=${clusterId}`}
-				class="btn btn-outline btn-xs gap-1.5"
-			>
-				<Icon name="download" class="w-3.5 h-3.5" /> Export CSV
-			</a>
+			<div class="flex items-center gap-1.5">
+				<a
+					href={`/api/reports/sarif?clusterId=${clusterId}`}
+					class="btn btn-outline btn-primary btn-xs gap-1.5"
+					data-testid="download-sarif-btn"
+				>
+					<Icon name="download" class="w-3.5 h-3.5" /> SARIF 2.1.0
+				</a>
+				<a
+					href={`/api/reports/vulnerability-export/download?clusterId=${clusterId}`}
+					class="btn btn-outline btn-xs gap-1.5"
+				>
+					<Icon name="download" class="w-3.5 h-3.5" /> Export CSV
+				</a>
+			</div>
 		{/if}
 	</div>
 
@@ -158,11 +171,70 @@
 			/>
 		</div>
 	{:else if activeReport === 'vulnerability-difference-by-date' && diffSummary}
-		<div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
-			<div class="m9-card p-4"><div class="text-xs opacity-60">Critical</div><div class="text-2xl font-bold text-error tabular-nums">{diffTotals.critical ?? 0}</div></div>
-			<div class="m9-card p-4"><div class="text-xs opacity-60">High / Major</div><div class="text-2xl font-bold text-warning tabular-nums">{diffTotals.major ?? 0}</div></div>
-			<div class="m9-card p-4"><div class="text-xs opacity-60">Medium</div><div class="text-2xl font-bold text-info tabular-nums">{diffTotals.medium ?? 0}</div></div>
-			<div class="m9-card p-4"><div class="text-xs opacity-60">Low</div><div class="text-2xl font-bold tabular-nums">{diffTotals.low ?? 0}</div></div>
+		<div class="space-y-4" data-testid="drift-diff-panel">
+			<div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+				<div class="m9-card p-4"><div class="text-xs opacity-60">Critical</div><div class="text-2xl font-bold text-error tabular-nums">{diffTotals.critical ?? 0}</div></div>
+				<div class="m9-card p-4"><div class="text-xs opacity-60">High / Major</div><div class="text-2xl font-bold text-warning tabular-nums">{diffTotals.major ?? 0}</div></div>
+				<div class="m9-card p-4"><div class="text-xs opacity-60">Added / Fixed</div><div class="text-2xl font-bold tabular-nums"><span class="text-error">+{diffAdded.length}</span> / <span class="text-success">-{diffFixed.length}</span></div></div>
+				<div class="m9-card p-4"><div class="text-xs opacity-60">Persisted CVEs</div><div class="text-2xl font-bold text-info tabular-nums">{diffPersisted}</div></div>
+			</div>
+
+			{#if diffAdded.length > 0 || diffFixed.length > 0}
+				<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+					<div class="m9-card overflow-x-auto">
+						<div class="px-4 py-2.5 border-b border-base-200 font-semibold text-xs uppercase text-error">Newly Introduced CVEs ({diffAdded.length})</div>
+						<table class="table table-xs table-zebra">
+							<thead><tr><th>Image</th><th>CVE</th><th>Severity</th><th>Package</th></tr></thead>
+							<tbody>
+								{#each diffAdded as item}
+									<tr>
+										<td class="font-mono text-[11px]">{item.image}</td>
+										<td class="font-mono font-semibold">{item.cve}</td>
+										<td><SeverityBadge severity={String(item.severity ?? 'LOW')} /></td>
+										<td class="text-xs">{item.packageName}</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+					<div class="m9-card overflow-x-auto">
+						<div class="px-4 py-2.5 border-b border-base-200 font-semibold text-xs uppercase text-success">Remediated / Fixed CVEs ({diffFixed.length})</div>
+						<table class="table table-xs table-zebra">
+							<thead><tr><th>Image</th><th>CVE</th><th>Severity</th><th>Package</th></tr></thead>
+							<tbody>
+								{#each diffFixed as item}
+									<tr>
+										<td class="font-mono text-[11px]">{item.image}</td>
+										<td class="font-mono font-semibold">{item.cve}</td>
+										<td><SeverityBadge severity={String(item.severity ?? 'LOW')} /></td>
+										<td class="text-xs">{item.packageName}</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+				</div>
+			{/if}
+
+			{#if clusterDrift.length > 0}
+				<div class="m9-card overflow-x-auto">
+					<div class="px-4 py-2.5 border-b border-base-200 font-semibold text-xs uppercase opacity-75">Multi-Cluster Live Posture Drift Comparison</div>
+					<table class="table table-xs table-zebra">
+						<thead><tr><th>Cluster</th><th>Images</th><th>Critical</th><th>High</th><th>Pod Compliance</th></tr></thead>
+						<tbody>
+							{#each clusterDrift as cd}
+								<tr>
+									<td class="font-semibold text-xs">{cd.clusterName}</td>
+									<td class="tabular-nums">{cd.images}</td>
+									<td><SeverityBadge severity="CRITICAL" count={Number(cd.critical ?? 0)} /></td>
+									<td><SeverityBadge severity="HIGH" count={Number(cd.major ?? 0)} /></td>
+									<td class="font-mono text-xs">{cd.compliantPods}/{cd.totalPods}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{/if}
 		</div>
 	{:else if reportRows.length === 0}
 		<div class="m9-card p-8 text-center text-sm opacity-70">

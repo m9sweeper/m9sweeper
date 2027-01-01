@@ -220,19 +220,235 @@ async fn vulnerability_difference(
     .bind(q.cluster_id)
     .fetch_one(&state.db)
     .await?;
+
+    let cur_crit: i64 = row.try_get("critical")?;
+    let cur_maj: i64 = row.try_get("major")?;
+    let cur_med: i64 = row.try_get("medium")?;
+    let cur_low: i64 = row.try_get("low")?;
+
+    // Compute real added/fixed/persisted CVEs between earliest & latest scan per image
+    let scan_pairs = sqlx::query(
+        "WITH ranked AS (
+            SELECT sr.id, sr.image_id, i.url || '/' || i.name || ':' || i.tag AS image_ref,
+                   ROW_NUMBER() OVER (PARTITION BY sr.image_id ORDER BY sr.finished_at ASC) AS rn_first,
+                   ROW_NUMBER() OVER (PARTITION BY sr.image_id ORDER BY sr.finished_at DESC) AS rn_last,
+                   COUNT(*) OVER (PARTITION BY sr.image_id) AS scan_cnt
+            FROM image_scan_results sr
+            JOIN images i ON i.id = sr.image_id
+            WHERE i.deleted_at IS NULL AND ($1::BIGINT IS NULL OR i.cluster_id = $1)
+         )
+         SELECT f.image_ref, f.id AS first_id, l.id AS last_id
+         FROM ranked f
+         JOIN ranked l ON l.image_id = f.image_id AND l.rn_last = 1
+         WHERE f.rn_first = 1 AND f.scan_cnt >= 2
+         LIMIT 50",
+    )
+    .bind(q.cluster_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let mut added = Vec::new();
+    let mut fixed = Vec::new();
+    let mut persisted_count: i64 = 0;
+
+    for pair in scan_pairs {
+        let image_ref: String = pair.try_get("image_ref")?;
+        let first_id: i64 = pair.try_get("first_id")?;
+        let last_id: i64 = pair.try_get("last_id")?;
+
+        let first_rows = sqlx::query(
+            "SELECT type, severity, package_name, fixed_version FROM image_scan_results_issues WHERE image_results_id = $1 LIMIT 500",
+        )
+        .bind(first_id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        let last_rows = sqlx::query(
+            "SELECT type, severity, package_name, fixed_version FROM image_scan_results_issues WHERE image_results_id = $1 LIMIT 500",
+        )
+        .bind(last_id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+
+        let mut first_set = std::collections::HashSet::new();
+        for r in &first_rows {
+            let cve: String = r.try_get("type").unwrap_or_default();
+            let pkg: String = r.try_get("package_name").unwrap_or_default();
+            first_set.insert((cve, pkg));
+        }
+        let mut last_set = std::collections::HashSet::new();
+        for r in &last_rows {
+            let cve: String = r.try_get("type").unwrap_or_default();
+            let sev: String = r.try_get("severity").unwrap_or_default();
+            let pkg: String = r.try_get("package_name").unwrap_or_default();
+            let fix: String = r.try_get("fixed_version").unwrap_or_default();
+            let key = (cve.clone(), pkg.clone());
+            if first_set.contains(&key) {
+                persisted_count += 1;
+            } else if added.len() < 100 {
+                added.push(json!({
+                    "image": image_ref,
+                    "cve": cve,
+                    "severity": sev,
+                    "packageName": pkg,
+                    "fixedVersion": fix
+                }));
+            }
+            last_set.insert(key);
+        }
+        for r in &first_rows {
+            let cve: String = r.try_get("type").unwrap_or_default();
+            let sev: String = r.try_get("severity").unwrap_or_default();
+            let pkg: String = r.try_get("package_name").unwrap_or_default();
+            if !last_set.contains(&(cve.clone(), pkg.clone())) && fixed.len() < 100 {
+                fixed.push(json!({
+                    "image": image_ref,
+                    "cve": cve,
+                    "severity": sev,
+                    "packageName": pkg
+                }));
+            }
+        }
+    }
+
+    // Multi-cluster posture comparison across all active clusters
+    let drift_rows = sqlx::query(
+        "SELECT c.id, c.name,
+                COUNT(DISTINCT i.id)::BIGINT AS images,
+                COALESCE(SUM(i.critical_issues), 0)::BIGINT AS critical,
+                COALESCE(SUM(i.major_issues), 0)::BIGINT AS major,
+                (SELECT COUNT(*)::BIGINT FROM kubernetes_pods p WHERE p.cluster_id = c.id AND p.compliant = TRUE) AS compliant_pods,
+                (SELECT COUNT(*)::BIGINT FROM kubernetes_pods p WHERE p.cluster_id = c.id) AS total_pods
+         FROM clusters c
+         LEFT JOIN images i ON i.cluster_id = c.id AND i.deleted_at IS NULL
+         WHERE c.deleted_at IS NULL
+         GROUP BY c.id, c.name
+         ORDER BY critical DESC, major DESC, c.id ASC
+         LIMIT 50",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let mut cluster_drift = Vec::with_capacity(drift_rows.len());
+    for dr in drift_rows {
+        cluster_drift.push(json!({
+            "clusterId": dr.try_get::<i64, _>("id")?,
+            "clusterName": dr.try_get::<String, _>("name")?,
+            "images": dr.try_get::<i64, _>("images")?,
+            "critical": dr.try_get::<i64, _>("critical")?,
+            "major": dr.try_get::<i64, _>("major")?,
+            "compliantPods": dr.try_get::<i64, _>("compliant_pods")?,
+            "totalPods": dr.try_get::<i64, _>("total_pods")?,
+        }));
+    }
+
     Ok(Json(json!({
         "startDate": start,
         "endDate": end,
         "currentTotals": {
-            "critical": row.try_get::<i64, _>("critical")?,
-            "major": row.try_get::<i64, _>("major")?,
-            "medium": row.try_get::<i64, _>("medium")?,
-            "low": row.try_get::<i64, _>("low")?,
+            "critical": cur_crit,
+            "major": cur_maj,
+            "medium": cur_med,
+            "low": cur_low,
         },
-        "added": [],
-        "fixed": [],
-        "persisted": []
+        "added": added,
+        "fixed": fixed,
+        "persistedCount": persisted_count,
+        "clusterDrift": cluster_drift
     })))
+}
+
+/// SARIF 2.1.0 export compatible with GitHub Security Code Scanning & GitLab Security Dashboards.
+async fn sarif_export(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Query(q): Query<ReportQuery>,
+) -> AppResult<impl IntoResponse> {
+    let rows = sqlx::query(
+        "SELECT i.url || '/' || i.name || ':' || i.tag AS image_ref,
+                iss.type AS cve, iss.severity, iss.package_name,
+                iss.installed_version, iss.fixed_version, iss.description
+         FROM images i
+         JOIN image_scan_results r ON r.image_id = i.id
+         JOIN image_scan_results_issues iss ON iss.image_results_id = r.id
+         WHERE i.deleted_at IS NULL AND ($1::BIGINT IS NULL OR i.cluster_id = $1)
+         ORDER BY iss.id DESC LIMIT 2000",
+    )
+    .bind(q.cluster_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut rules_map = std::collections::BTreeMap::<String, Value>::new();
+    let mut results = Vec::with_capacity(rows.len());
+
+    for r in rows {
+        let img: String = r.try_get("image_ref")?;
+        let cve: String = r.try_get("cve")?;
+        let sev: String = r.try_get("severity")?;
+        let pkg: String = r.try_get("package_name")?;
+        let installed: String = r.try_get("installed_version")?;
+        let fixed: String = r.try_get("fixed_version")?;
+        let desc: String = r.try_get("description")?;
+
+        let level = match sev.as_str() {
+            "CRITICAL" | "HIGH" => "error",
+            "MEDIUM" => "warning",
+            _ => "note",
+        };
+        rules_map.entry(cve.clone()).or_insert_with(|| {
+            json!({
+                "id": cve,
+                "shortDescription": { "text": format!("{cve} ({sev}) in {pkg}") },
+                "fullDescription": { "text": if desc.is_empty() { format!("Vulnerability {cve} detected by m9sweeper Trivy scanner.") } else { desc } },
+                "properties": { "tags": ["security", "container", sev.to_lowercase()] }
+            })
+        });
+        results.push(json!({
+            "ruleId": cve,
+            "level": level,
+            "message": {
+                "text": format!("{cve} ({sev}) in {pkg} {installed} (fixed: {}) on image {img}", if fixed.is_empty() { "none" } else { &fixed })
+            },
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": { "uri": img }
+                }
+            }]
+        }));
+    }
+
+    let sarif = json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "m9sweeper",
+                    "version": m9_shared::APP_VERSION,
+                    "informationUri": "https://m9sweeper.io",
+                    "rules": rules_map.into_values().collect::<Vec<_>>()
+                }
+            },
+            "results": results
+        }]
+    });
+
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/sarif+json; charset=utf-8",
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"m9sweeper-report.sarif\"",
+            ),
+        ],
+        sarif.to_string(),
+    ))
 }
 
 async fn security_audit_report(
@@ -409,4 +625,5 @@ pub fn router() -> Router<AppState> {
             "/api/reports/security-audit-report",
             get(security_audit_report),
         )
+        .route("/api/reports/sarif", get(sarif_export))
 }

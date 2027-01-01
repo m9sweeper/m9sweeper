@@ -78,5 +78,24 @@ test.describe('Cluster Workspace Full Parity (10 Tabs + 8 Reports)', () => {
 		const htmlResp = await page.request.get('/api/reports/security-audit-report?clusterId=1');
 		expect(htmlResp.ok()).toBeTruthy();
 		expect(await htmlResp.text()).toContain('m9sweeper Security Audit Report');
+
+		// Verify Multi-Cluster Drift Diff UI + SARIF 2.1.0 export
+		await page.getByRole('button', { name: 'Diff By Date' }).click();
+		await expect(page.getByTestId('drift-diff-panel')).toBeVisible();
+		await expect(page.getByTestId('download-sarif-btn')).toBeVisible();
+
+		const sarifResp = await page.request.get('/api/reports/sarif?clusterId=1');
+		expect(sarifResp.ok()).toBeTruthy();
+		const sarif = (await sarifResp.json()) as { version: string; runs: Array<{ tool: { driver: { name: string } } }> };
+		expect(sarif.version).toBe('2.1.0');
+		expect(sarif.runs[0].tool.driver.name).toBe('m9sweeper');
+	});
+
+	test('verifies Cluster Info 6 live component health probes and one-click install guides', async ({ page }) => {
+		await page.goto('/private/clusters/1/info');
+		await expect(page.getByTestId('health-probes-grid')).toBeVisible();
+		await expect(page.getByTestId('install-guides-card')).toBeVisible();
+		await page.getByTestId('refresh-probes-btn').click();
+		await expect(page.getByText('Live component health probes refreshed')).toBeVisible();
 	});
 });

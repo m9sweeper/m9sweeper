@@ -258,6 +258,8 @@ mod tests {
             ("GET", "/api/reports/vulnerability-export"),
             ("GET", "/api/reports/worst-images"),
             ("GET", "/api/reports/security-audit-report"),
+            ("GET", "/api/reports/sarif"),
+            ("GET", "/api/clusters/1/health-probes"),
             ("GET", "/api/scanners"),
             ("POST", "/api/scanners"),
             ("POST", "/api/clusters/1/images/scan-all"),
