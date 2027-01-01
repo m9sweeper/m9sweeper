@@ -176,15 +176,16 @@ async fn historical_vulnerabilities(
     Query(q): Query<ReportQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
     let rows = sqlx::query(
-        "SELECT saved_date,
-                COALESCE(SUM(critical_issues), 0)::BIGINT AS critical,
-                COALESCE(SUM(major_issues), 0)::BIGINT AS major,
-                COALESCE(SUM(medium_issues), 0)::BIGINT AS medium,
-                COALESCE(SUM(low_issues), 0)::BIGINT AS low
-         FROM history_kubernetes_images
-         WHERE ($1::BIGINT IS NULL OR cluster_id = $1)
-         GROUP BY saved_date
-         ORDER BY saved_date DESC LIMIT 90",
+        "SELECT h.saved_date,
+                COALESCE(SUM(i.critical_issues), 0)::BIGINT AS critical,
+                COALESCE(SUM(i.major_issues), 0)::BIGINT AS major,
+                COALESCE(SUM(i.medium_issues), 0)::BIGINT AS medium,
+                COALESCE(SUM(i.low_issues), 0)::BIGINT AS low
+         FROM history_kubernetes_images h
+         LEFT JOIN images i ON i.id = h.image_id
+         WHERE ($1::BIGINT IS NULL OR h.cluster_id = $1)
+         GROUP BY h.saved_date
+         ORDER BY h.saved_date DESC LIMIT 90",
     )
     .bind(q.cluster_id)
     .fetch_all(&state.db)

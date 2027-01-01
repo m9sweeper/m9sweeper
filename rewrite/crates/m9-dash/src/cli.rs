@@ -13,6 +13,7 @@ use crate::{
 };
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial_schema.sql");
+const MIGRATION_0002: &str = include_str!("../migrations/0002_query_indexes.sql");
 
 pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     sqlx::query(
@@ -24,21 +25,26 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
     .execute(pool)
     .await?;
 
-    let already: Option<String> = sqlx::query_scalar(
-        "SELECT version FROM _m9_migrations WHERE version = '0001_initial_schema'",
-    )
-    .fetch_optional(pool)
-    .await?;
+    for (version, sql) in [
+        ("0001_initial_schema", MIGRATION_0001),
+        ("0002_query_indexes", MIGRATION_0002),
+    ] {
+        let already: Option<String> =
+            sqlx::query_scalar("SELECT version FROM _m9_migrations WHERE version = $1")
+                .bind(version)
+                .fetch_optional(pool)
+                .await?;
 
-    if already.is_none() {
-        sqlx::raw_sql(MIGRATION_0001).execute(pool).await?;
-        sqlx::query("INSERT INTO _m9_migrations (version) VALUES ('0001_initial_schema')")
-            .execute(pool)
-            .await?;
-        tracing::info!("applied migration 0001_initial_schema");
-    } else {
-        tracing::info!("database migrations already up to date");
+        if already.is_none() {
+            sqlx::raw_sql(sql).execute(pool).await?;
+            sqlx::query("INSERT INTO _m9_migrations (version) VALUES ($1)")
+                .bind(version)
+                .execute(pool)
+                .await?;
+            tracing::info!(%version, "applied database migration");
+        }
     }
+    tracing::info!("database migrations up to date");
     Ok(())
 }
 

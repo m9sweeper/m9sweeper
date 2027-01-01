@@ -766,7 +766,7 @@ async fn list_deployments(
     Query(q): Query<ClusterQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
     let rows = sqlx::query(
-        "SELECT id, cluster_id, namespace, name, generation, compliant
+        "SELECT id, cluster_id, namespace, name, k8s_uid, compliant
          FROM kubernetes_deployments
          WHERE ($1::BIGINT IS NULL OR cluster_id = $1)
            AND ($2::TEXT IS NULL OR namespace = $2)
@@ -783,7 +783,7 @@ async fn list_deployments(
             "clusterId": r.try_get::<i64, _>("cluster_id")?,
             "namespace": r.try_get::<String, _>("namespace")?,
             "name": r.try_get::<String, _>("name")?,
-            "generation": r.try_get::<i64, _>("generation")?,
+            "k8sUid": r.try_get::<String, _>("k8s_uid")?,
             "compliant": r.try_get::<bool, _>("compliant")?,
         }));
     }

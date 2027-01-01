@@ -218,7 +218,7 @@ async fn create_user(
         let token_hash = sha256_hex(&raw_token);
         let expires = chrono::Utc::now() + chrono::Duration::hours(24);
         let _ = sqlx::query(
-            "INSERT INTO reset_password (user_id, token_hash, token_type, expires_at) VALUES ($1, $2, 'activate', $3)",
+            "INSERT INTO password_resets (user_id, token_hash, purpose, expires_at) VALUES ($1, $2, 'activate', $3)",
         )
         .bind(id)
         .bind(token_hash)

@@ -911,7 +911,7 @@ async fn request_password_reset(
         let token_hash = sha256_hex(&raw_token);
         let expires = Utc::now() + Duration::hours(1);
         let _ = sqlx::query(
-            "INSERT INTO reset_password (user_id, token_hash, token_type, expires_at) VALUES ($1, $2, 'reset', $3)",
+            "INSERT INTO password_resets (user_id, token_hash, purpose, expires_at) VALUES ($1, $2, 'reset', $3)",
         )
         .bind(uid)
         .bind(token_hash)
@@ -947,8 +947,8 @@ async fn apply_token_password(
     }
     let token_hash = sha256_hex(token);
     let row = sqlx::query(
-        "SELECT id, user_id FROM reset_password
-         WHERE token_hash = $1 AND token_type = $2 AND used_at IS NULL AND expires_at > NOW()",
+        "SELECT id, user_id FROM password_resets
+         WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > NOW()",
     )
     .bind(&token_hash)
     .bind(expected_type)
@@ -967,7 +967,7 @@ async fn apply_token_password(
     .bind(user_id)
     .execute(&state.db)
     .await?;
-    sqlx::query("UPDATE reset_password SET used_at = NOW() WHERE id = $1")
+    sqlx::query("UPDATE password_resets SET used_at = NOW() WHERE id = $1")
         .bind(rec_id)
         .execute(&state.db)
         .await?;
