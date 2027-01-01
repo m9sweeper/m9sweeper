@@ -25,6 +25,25 @@ struct ClaimJobReq {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ScanIssuePayload {
+    cve_id: String,
+    severity: String,
+    #[serde(default)]
+    is_fixable: bool,
+    #[serde(default)]
+    package_name: String,
+    #[serde(default)]
+    installed_version: String,
+    #[serde(default)]
+    fixed_version: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    extra_data: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CompleteJobReq {
     worker_id: String,
     image_digest: Option<String>,
@@ -35,6 +54,8 @@ struct CompleteJobReq {
     negligible_issues: i32,
     #[serde(default)]
     summary: String,
+    #[serde(default)]
+    issues: Vec<ScanIssuePayload>,
 }
 
 #[derive(Deserialize)]
@@ -264,8 +285,50 @@ async fn complete_scan_job(
     .bind(image_id)
     .execute(&mut *tx)
     .await?;
+
+    let scan_result_id: i64 = sqlx::query_scalar(
+        "INSERT INTO image_scan_results
+            (image_id, scanner_name, summary, policy_status, critical_issues, major_issues, medium_issues, low_issues, negligible_issues, started_at, finished_at)
+         VALUES ($1, 'TRIVY', $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
+         RETURNING id",
+    )
+    .bind(image_id)
+    .bind(&body.summary)
+    .bind(body.critical_issues == 0)
+    .bind(body.critical_issues)
+    .bind(body.major_issues)
+    .bind(body.medium_issues)
+    .bind(body.low_issues)
+    .bind(body.negligible_issues)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    for iss in &body.issues {
+        sqlx::query(
+            "INSERT INTO image_scan_results_issues
+                (image_results_id, type, severity, is_compliant, is_fixable, package_name, installed_version, fixed_version, description, extra_data)
+             VALUES ($1, $2, $3, FALSE, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(scan_result_id)
+        .bind(&iss.cve_id)
+        .bind(&iss.severity)
+        .bind(iss.is_fixable)
+        .bind(&iss.package_name)
+        .bind(&iss.installed_version)
+        .bind(&iss.fixed_version)
+        .bind(&iss.description)
+        .bind(&iss.extra_data)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     tx.commit().await?;
-    Ok(Json(json!({ "completed": true, "imageId": image_id })))
+    Ok(Json(json!({
+        "completed": true,
+        "imageId": image_id,
+        "scanResultId": scan_result_id,
+        "issuesStored": body.issues.len()
+    })))
 }
 
 async fn fail_scan_job(

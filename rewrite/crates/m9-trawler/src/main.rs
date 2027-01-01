@@ -231,6 +231,22 @@ async fn run_listen_mode(
 
         match scan_res {
             Ok(parsed) => {
+                let issues_json: Vec<Value> = parsed
+                    .issues
+                    .iter()
+                    .map(|i| {
+                        json!({
+                            "cveId": i.cve_id,
+                            "severity": i.severity,
+                            "isFixable": i.is_fixable,
+                            "packageName": i.package_name,
+                            "installedVersion": i.installed_version,
+                            "fixedVersion": i.fixed_version,
+                            "description": i.description,
+                            "extraData": i.extra_data,
+                        })
+                    })
+                    .collect();
                 let _ = http
                     .post(format!("{base}/api/trawler/jobs/{}/complete", job.id))
                     .header("x-api-key", api_key)
@@ -243,6 +259,7 @@ async fn run_listen_mode(
                         "lowIssues": parsed.low_count,
                         "negligibleIssues": parsed.negligible_count,
                         "summary": format!("{} total vulnerabilities", parsed.issues.len()),
+                        "issues": issues_json,
                     }))
                     .send()
                     .await;

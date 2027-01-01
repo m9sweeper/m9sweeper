@@ -271,6 +271,50 @@ async fn security_audit_report(
             .await
             .unwrap_or(0);
 
+    let pod_stats = sqlx::query(
+        "SELECT COUNT(*) FILTER (WHERE compliant = TRUE)::BIGINT AS compliant,
+                COUNT(*) FILTER (WHERE compliant = FALSE)::BIGINT AS non_compliant
+         FROM kubernetes_pods WHERE cluster_id = $1",
+    )
+    .bind(cid)
+    .fetch_one(&state.db)
+    .await?;
+    let pods_compliant: i64 = pod_stats.try_get("compliant")?;
+    let pods_noncompliant: i64 = pod_stats.try_get("non_compliant")?;
+
+    let worst_rows = sqlx::query(
+        "SELECT url, name, tag, critical_issues, major_issues, medium_issues, low_issues
+         FROM images WHERE cluster_id = $1 AND deleted_at IS NULL
+         ORDER BY critical_issues DESC, major_issues DESC LIMIT 10",
+    )
+    .bind(cid)
+    .fetch_all(&state.db)
+    .await?;
+
+    let latest_bench: Option<Value> = sqlx::query_scalar(
+        "SELECT results_summary FROM kube_bench WHERE cluster_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(cid)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+
+    let pentest_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM kube_hunter WHERE cluster_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(cid)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
+
+    let active_exceptions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM exceptions WHERE status = 'active' AND deleted_at IS NULL",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
+
     let generated_at = chrono::Utc::now().to_rfc3339();
     if q.format.as_deref() == Some("json") {
         return Ok((
@@ -280,14 +324,47 @@ async fn security_audit_report(
                 "clusterName": cluster_name,
                 "generatedAt": generated_at,
                 "images": { "total": total_images, "critical": critical, "major": major, "medium": medium, "low": low },
-                "falcoEvents": falco_count
+                "pods": { "compliant": pods_compliant, "nonCompliant": pods_noncompliant },
+                "falcoEvents": falco_count,
+                "latestKubeBench": latest_bench,
+                "clusterPentestReports": pentest_count,
+                "activeExceptions": active_exceptions
             })
             .to_string(),
         ));
     }
 
+    let mut worst_html = String::new();
+    for r in &worst_rows {
+        let img = format!(
+            "{}/{}:{}",
+            r.try_get::<String, _>("url")?,
+            r.try_get::<String, _>("name")?,
+            r.try_get::<String, _>("tag")?
+        );
+        worst_html.push_str(&format!(
+            "<tr><td><code>{img}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            r.try_get::<i32, _>("critical_issues")?,
+            r.try_get::<i32, _>("major_issues")?,
+            r.try_get::<i32, _>("medium_issues")?,
+            r.try_get::<i32, _>("low_issues")?
+        ));
+    }
+    let bench_summary = latest_bench
+        .as_ref()
+        .map(|b| {
+            format!(
+                "Pass: {} | Fail: {} | Warn: {} | Info: {}",
+                b.get("total_pass").and_then(Value::as_i64).unwrap_or(0),
+                b.get("total_fail").and_then(Value::as_i64).unwrap_or(0),
+                b.get("total_warn").and_then(Value::as_i64).unwrap_or(0),
+                b.get("total_info").and_then(Value::as_i64).unwrap_or(0),
+            )
+        })
+        .unwrap_or_else(|| "No kube-bench CIS report ingested yet".to_string());
+
     let html = format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Security Audit Report - {cluster_name}</title><style>@media print{{body{{font-size:11pt}} .no-print{{display:none}}}}body{{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#0f172a}}table{{width:100%;border-collapse:collapse;margin:1rem 0}}th,td{{border:1px solid #cbd5e1;padding:0.5rem;text-align:left}}th{{background:#f1f5f9}}</style></head><body><h1>m9sweeper Security Audit Report</h1><p><strong>Cluster:</strong> {cluster_name} &middot; <strong>Generated:</strong> {generated_at}</p><h2>Image Vulnerability Summary</h2><table><thead><tr><th>Total Images</th><th>Critical</th><th>High / Major</th><th>Medium</th><th>Low</th></tr></thead><tbody><tr><td>{total_images}</td><td>{critical}</td><td>{major}</td><td>{medium}</td><td>{low}</td></tr></tbody></table><h2>Runtime Security (Falco)</h2><p>Recorded runtime anomalies: <strong>{falco_count}</strong></p></body></html>"#
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Security Audit Report - {cluster_name}</title><style>@media print{{body{{font-size:10.5pt}} .no-print{{display:none}}}}body{{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;color:#0f172a}}h1{{margin-bottom:.25rem}}h2{{margin-top:1.75rem;border-bottom:1px solid #e2e8f0;padding-bottom:.25rem}}table{{width:100%;border-collapse:collapse;margin:.75rem 0}}th,td{{border:1px solid #cbd5e1;padding:0.45rem 0.6rem;text-align:left;font-size:.9rem}}th{{background:#f1f5f9}}.btn{{background:#4f46e5;color:#fff;border:none;padding:.5rem 1rem;border-radius:.375rem;cursor:pointer;font-weight:600}}</style></head><body><div class="no-print" style="float:right"><button class="btn" onclick="window.print()">Print / Save PDF</button></div><h1>m9sweeper Security Audit Report</h1><p><strong>Cluster:</strong> {cluster_name} &middot; <strong>Generated:</strong> {generated_at}</p><h2>1. Image Vulnerability Summary</h2><table><thead><tr><th>Total Images</th><th>Critical</th><th>High / Major</th><th>Medium</th><th>Low</th></tr></thead><tbody><tr><td>{total_images}</td><td>{critical}</td><td>{major}</td><td>{medium}</td><td>{low}</td></tr></tbody></table><h2>2. Top Vulnerable Images</h2><table><thead><tr><th>Image</th><th>Critical</th><th>High</th><th>Medium</th><th>Low</th></tr></thead><tbody>{worst_html}</tbody></table><h2>3. Pod Compliance &amp; Active Exceptions</h2><p>Compliant Pods: <strong>{pods_compliant}</strong> &middot; Non-Compliant Pods: <strong>{pods_noncompliant}</strong> &middot; Active Org Exceptions: <strong>{active_exceptions}</strong></p><h2>4. CIS Kubernetes Benchmark (kube-bench)</h2><p>{bench_summary}</p><h2>5. Runtime Security (Falco) &amp; Cluster Pentest (trivy k8s)</h2><p>Recorded Falco Anomalies: <strong>{falco_count}</strong> &middot; Cluster Pentest Reports: <strong>{pentest_count}</strong></p></body></html>"#
     );
     Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html))
 }

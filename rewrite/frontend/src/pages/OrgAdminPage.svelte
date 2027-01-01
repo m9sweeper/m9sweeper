@@ -43,6 +43,22 @@
 	let formAltSeverity = $state('LOW');
 	let formBool1 = $state(true);
 	let formBool2 = $state(false);
+	// Full SSO (OAuth2 + 14-field LDAP) config
+	let ssoClientSecret = $state('');
+	let ssoTokenUri = $state('');
+	let ssoScopes = $state('openid email profile');
+	let ssoAllowedDomains = $state('');
+	let ldapUsernameAttr = $state('uid');
+	let ldapAdminDn = $state('');
+	let ldapAdminPass = $state('');
+	let ldapDefaultAuth = $state('READ_ONLY');
+	let ldapGroupBase = $state('');
+	let ldapGroupClass = $state('groupOfNames');
+	let ldapGroupMemberAttr = $state('member');
+	let ldapGroupLevelAttr = $state('cn');
+	let ldapViewVal = $state('');
+	let ldapAdminVal = $state('');
+	let ldapSuperVal = $state('');
 
 	const TABS: Array<{ id: OrgSection; label: string; roles: string[] }> = [
 		{ id: 'policies', label: 'Policies', roles: ['SUPER_ADMIN', 'ADMIN', 'READ_ONLY'] },
@@ -159,8 +175,30 @@
 					isRedirectable: formType !== 'LDAP',
 					authConfig:
 						formType === 'LDAP'
-							? { url: formExtra2, userSearchBase: formDesc, usernameAttribute: 'uid', defaultUserAuthority: 'READ_ONLY' }
-							: { clientId: formExtra2, authorizationUri: formDesc, accessScopes: 'openid email profile' }
+							? {
+									url: formExtra2,
+									userSearchBase: formDesc,
+									usernameAttribute: ldapUsernameAttr,
+									adminDn: ldapAdminDn,
+									adminPassword: ldapAdminPass,
+									defaultUserAuthority: ldapDefaultAuth,
+									groupSearchBase: ldapGroupBase,
+									groupClass: ldapGroupClass,
+									groupMemberAttribute: ldapGroupMemberAttr,
+									groupMemberUserAttribute: '',
+									groupAuthLevelAttribute: ldapGroupLevelAttr,
+									groupAuthViewOnlyValue: ldapViewVal,
+									groupAuthAdminValue: ldapAdminVal,
+									groupAuthSuperAdminValue: ldapSuperVal
+								}
+							: {
+									clientId: formExtra2,
+									clientSecret: ssoClientSecret,
+									authorizationUri: formDesc,
+									accessTokenUri: ssoTokenUri,
+									accessScopes: ssoScopes,
+									allowedUserDomains: ssoAllowedDomains
+								}
 				});
 			} else if (section === 'api-key') {
 				const res = await api.post<{ apiKey?: string }>('/api/api-key', { name: formName, isActive: true });
@@ -383,13 +421,48 @@
 			<input class="input input-bordered input-sm w-full" placeholder="Username / Access Key (optional)" bind:value={formDesc} />
 			<input type="password" class="input input-bordered input-sm w-full" placeholder="Password / Secret (optional)" bind:value={formExtra2} />
 		{:else if section === 'single-sign-on'}
-			<select class="select select-bordered select-sm w-full" bind:value={formType}>
-				<option value="OAUTH2">OAuth2 / OIDC</option>
-				<option value="LDAP">LDAP / Active Directory</option>
-			</select>
-			<input class="input input-bordered input-sm w-full" placeholder="Provider Type (GOOGLE / AZURE / GENERIC / OPENLDAP)" bind:value={formExtra1} />
-			<input class="input input-bordered input-sm w-full" placeholder={formType === 'LDAP' ? 'LDAP URL (ldaps://...)' : 'Client ID'} bind:value={formExtra2} />
-			<input class="input input-bordered input-sm w-full" placeholder={formType === 'LDAP' ? 'User Search Base (ou=users,dc=example,dc=org)' : 'Authorization URI'} bind:value={formDesc} />
+			<div class="grid grid-cols-2 gap-2">
+				<select class="select select-bordered select-sm w-full" bind:value={formType}>
+					<option value="OAUTH2">OAuth2 / OIDC (PKCE)</option>
+					<option value="LDAP">LDAP / Active Directory</option>
+				</select>
+				<input class="input input-bordered input-sm w-full" placeholder="Provider (GOOGLE / AZURE / GENERIC / OPENLDAP)" bind:value={formExtra1} />
+			</div>
+			{#if formType === 'OAUTH2'}
+				<div class="grid grid-cols-2 gap-2">
+					<input class="input input-bordered input-sm" placeholder="Client ID" bind:value={formExtra2} />
+					<input type="password" class="input input-bordered input-sm" placeholder="Client Secret" bind:value={ssoClientSecret} />
+				</div>
+				<input class="input input-bordered input-sm w-full" placeholder="Authorization URI" bind:value={formDesc} />
+				<input class="input input-bordered input-sm w-full" placeholder="Access Token URI" bind:value={ssoTokenUri} />
+				<div class="grid grid-cols-2 gap-2">
+					<input class="input input-bordered input-sm" placeholder="Scopes (openid email profile)" bind:value={ssoScopes} />
+					<input class="input input-bordered input-sm" placeholder="Allowed Domains (a.com,b.com)" bind:value={ssoAllowedDomains} />
+				</div>
+			{:else}
+				<div class="grid grid-cols-2 gap-2">
+					<input class="input input-bordered input-sm" placeholder="LDAP URL (ldaps://...)" bind:value={formExtra2} />
+					<input class="input input-bordered input-sm" placeholder="User Search Base" bind:value={formDesc} />
+					<input class="input input-bordered input-sm" placeholder="Username Attr (uid)" bind:value={ldapUsernameAttr} />
+					<select class="select select-bordered select-sm" bind:value={ldapDefaultAuth}>
+						<option value="NONE">Default: NONE (Deny)</option>
+						<option value="READ_ONLY">Default: READ_ONLY</option>
+						<option value="ADMIN">Default: ADMIN</option>
+						<option value="SUPER_ADMIN">Default: SUPER_ADMIN</option>
+					</select>
+					<input class="input input-bordered input-sm" placeholder="Admin Bind DN" bind:value={ldapAdminDn} />
+					<input type="password" class="input input-bordered input-sm" placeholder="Admin Bind Password" bind:value={ldapAdminPass} />
+					<input class="input input-bordered input-sm" placeholder="Group Search Base" bind:value={ldapGroupBase} />
+					<input class="input input-bordered input-sm" placeholder="Group ObjectClass" bind:value={ldapGroupClass} />
+					<input class="input input-bordered input-sm" placeholder="Group Member Attr" bind:value={ldapGroupMemberAttr} />
+					<input class="input input-bordered input-sm" placeholder="Group Auth Attr (cn)" bind:value={ldapGroupLevelAttr} />
+				</div>
+				<div class="grid grid-cols-3 gap-2">
+					<input class="input input-bordered input-xs" placeholder="View-Only Group" bind:value={ldapViewVal} />
+					<input class="input input-bordered input-xs" placeholder="Admin Group" bind:value={ldapAdminVal} />
+					<input class="input input-bordered input-xs" placeholder="SuperAdmin Group" bind:value={ldapSuperVal} />
+				</div>
+			{/if}
 		{:else if section === 'users'}
 			<input class="input input-bordered input-sm w-full" placeholder="Last Name" required bind:value={formDesc} />
 			<input type="email" class="input input-bordered input-sm w-full" placeholder="Email" required bind:value={formExtra1} />
