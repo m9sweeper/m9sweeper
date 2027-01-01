@@ -16,6 +16,9 @@ pub enum AdmissionDefaultAction {
 pub struct AppConfig {
     pub host: String,
     pub port: u16,
+    pub tls_port: u16,
+    pub tls_cert_path: Option<String>,
+    pub tls_key_path: Option<String>,
     pub base_url: String,
     pub database_url: String,
     pub db_max_connections: u32,
@@ -42,6 +45,12 @@ impl AppConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(3000);
+        let tls_port = env::var("TLS_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8443);
+        let tls_cert_path = env::var("TLS_CERT_PATH").ok().filter(|v| !v.is_empty());
+        let tls_key_path = env::var("TLS_KEY_PATH").ok().filter(|v| !v.is_empty());
         let base_url =
             env::var("SERVER_BASE_URL").unwrap_or_else(|_| format!("http://localhost:{port}"));
         let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| {
@@ -63,7 +72,10 @@ impl AppConfig {
             .unwrap_or(15);
         let encryption_key = env::var("M9_ENCRYPTION_KEY")
             .unwrap_or_else(|_| "dev-only-insecure-key-replace-in-production-32b".to_string());
-        let server_mode = match env::var("M9_SERVER_MODE").as_deref() {
+        let server_mode = match env::var("M9_SERVER_MODE")
+            .or_else(|_| env::var("SERVER_MODE"))
+            .as_deref()
+        {
             Ok("falco-only" | "FALCO_ONLY") => ServerMode::FalcoOnly,
             _ => ServerMode::Full,
         };
@@ -96,6 +108,9 @@ impl AppConfig {
         Self {
             host,
             port,
+            tls_port,
+            tls_cert_path,
+            tls_key_path,
             base_url,
             database_url,
             db_max_connections,

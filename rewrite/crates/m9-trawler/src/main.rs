@@ -113,14 +113,20 @@ async fn run_trivy_image_scan(
     image_ref: &str,
     extra_env: &HashMap<String, String>,
 ) -> Result<ParsedTrivyImageScan, String> {
-    let cache_dir =
-        std::env::var("TRIVY_CACHE_DIR").unwrap_or_else(|_| "/var/cache/trivy".to_string());
+    let cache_dir = std::env::var("TRIVY_CACHE_DIR")
+        .or_else(|_| std::env::var("M9_TRIVY_CACHE_DIR"))
+        .unwrap_or_else(|_| "/tmp/trivy-cache".to_string());
+    let _ = std::fs::create_dir_all(&cache_dir);
     let ttl_hours: u64 = std::env::var("TRIVY_DB_TTL_HOURS")
+        .or_else(|_| std::env::var("M9_TRIVY_DB_TTL_HOURS"))
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(6);
 
     let mut cmd = Command::new("trivy");
+    cmd.current_dir(&cache_dir)
+        .env("TMPDIR", &cache_dir)
+        .env("HOME", &cache_dir);
     cmd.args([
         "image",
         "--quiet",
@@ -134,7 +140,8 @@ async fn run_trivy_image_scan(
         &cache_dir,
     ]);
 
-    if let Ok(server_url) = std::env::var("TRIVY_SERVER_URL")
+    if let Ok(server_url) =
+        std::env::var("TRIVY_SERVER_URL").or_else(|_| std::env::var("M9_TRIVY_SERVER_URL"))
         && !server_url.trim().is_empty()
     {
         cmd.args(["--server", server_url.trim()]);
@@ -381,14 +388,18 @@ async fn main() -> ExitCode {
         return ExitCode::from(1);
     };
 
-    let dash_url =
-        std::env::var("M9SWEEPER_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
-    let api_key = std::env::var("M9SWEEPER_API_KEY").unwrap_or_default();
+    let dash_url = std::env::var("M9SWEEPER_URL")
+        .or_else(|_| std::env::var("M9_DASH_URL"))
+        .unwrap_or_else(|_| "http://localhost:3000".to_string());
+    let api_key = std::env::var("M9SWEEPER_API_KEY")
+        .or_else(|_| std::env::var("M9_API_KEY"))
+        .unwrap_or_default();
 
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("listen") | None => {
             let parallel: usize = std::env::var("TRAWLER_PARALLEL_SCANNERS")
+                .or_else(|_| std::env::var("M9_PARALLEL_SCANNERS"))
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2);

@@ -33,12 +33,17 @@ spec:
           env:
             - name: M9_DASH_URL
               value: {{ .Values.global.baseUrl | quote }}
+            {{- if .Values.global.apiKey }}
+            - name: M9_API_KEY
+              value: {{ .Values.global.apiKey | quote }}
+            {{- else }}
             - name: M9_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: m9sweeper-secrets
                   key: api-key
                   optional: true
+            {{- end }}
             - name: M9_TRIVY_CACHE_DIR
               value: "/tmp/trivy-cache"
             - name: M9_TRIVY_DB_TTL_HOURS

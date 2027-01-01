@@ -52,6 +52,10 @@ spec:
               value: {{ .Values.dash.init.clusterGroupName | quote }}
             - name: INIT_CLUSTER_NAME
               value: {{ .Values.dash.init.clusterName | quote }}
+            {{- if .Values.global.apiKey }}
+            - name: M9SWEEPER_API_KEY
+              value: {{ .Values.global.apiKey | quote }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -67,6 +71,10 @@ spec:
           ports:
             - name: http
               containerPort: 3000
+            {{- if .Values.dash.validatingWebhook.enabled }}
+            - name: https
+              containerPort: 8443
+            {{- end }}
           env:
             - name: SERVER_PORT
               value: "3000"
@@ -90,6 +98,14 @@ spec:
               value: {{ .Values.dash.cronEnabled | quote }}
             - name: ADMISSION_CONTROLLER_DEFAULT_ACTION
               value: {{ .Values.dash.admissionDefaultAction | quote }}
+            {{- if .Values.dash.validatingWebhook.enabled }}
+            - name: TLS_PORT
+              value: "8443"
+            - name: TLS_CERT_PATH
+              value: "/etc/m9-tls/tls.crt"
+            - name: TLS_KEY_PATH
+              value: "/etc/m9-tls/tls.key"
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -112,6 +128,16 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.dash.validatingWebhook.enabled }}
+            - name: webhook-tls
+              mountPath: /etc/m9-tls
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if .Values.dash.validatingWebhook.enabled }}
+        - name: webhook-tls
+          secret:
+            secretName: {{ .Release.Name }}-webhook-tls
+        {{- end }}

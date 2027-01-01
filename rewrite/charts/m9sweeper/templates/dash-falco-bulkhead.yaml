@@ -35,7 +35,7 @@ spec:
             - name: http
               containerPort: 3000
           env:
-            - name: SERVER_MODE
+            - name: M9_SERVER_MODE
               value: "falco-only"
             - name: SERVER_PORT
               value: "3000"

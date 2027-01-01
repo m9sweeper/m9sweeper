@@ -10,6 +10,7 @@ mod mailer;
 mod metrics;
 mod state;
 mod static_assets;
+mod tls;
 
 use std::net::SocketAddr;
 
@@ -105,6 +106,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .connect_lazy(&config.database_url)?;
 
             let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
+            let tls_addr: SocketAddr = format!("{}:{}", config.host, config.tls_port).parse()?;
+            let tls_pair = config
+                .tls_cert_path
+                .clone()
+                .zip(config.tls_key_path.clone());
             let cron_enabled = config.cron_enabled;
             let mode = config.server_mode;
             let state = AppState::new(pool, config)?;
@@ -113,9 +119,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cron::spawn_scheduler(state.clone());
             }
 
+            let app = api::build_app_router(state);
+            if let Some((cert_path, key_path)) = tls_pair {
+                let tls_app = app.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = tls::serve_tls(tls_addr, &cert_path, &key_path, tls_app).await
+                    {
+                        tracing::error!(error = %err, "HTTPS TLS listener exited with error");
+                    }
+                });
+            }
+
             tracing::info!(%addr, ?mode, version = m9_shared::APP_VERSION, "starting m9-dash");
             let listener = TcpListener::bind(addr).await?;
-            axum::serve(listener, api::build_app_router(state)).await?;
+            axum::serve(listener, app).await?;
         }
         Some(other) => return Err(format!("unknown command: {other}").into()),
     }

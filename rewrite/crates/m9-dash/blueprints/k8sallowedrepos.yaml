@@ -19,17 +19,20 @@ spec:
                 type: string
   targets:
     - target: admission.k8s.gatekeeper.sh
-      rego: |
-        package k8sallowedrepos
-        import rego.v1
+      code:
+        - engine: Rego
+          source:
+            version: "v1"
+            rego: |
+              package k8sallowedrepos
 
-        violation contains {"msg": msg} if {
-          some container in input.review.object.spec.containers
-          not any_prefix(container.image, input.parameters.repos)
-          msg := sprintf("container <%v> has an invalid image repo <%v>", [container.name, container.image])
-        }
+              violation contains {"msg": msg} if {
+                some container in input.review.object.spec.containers
+                not any_prefix(container.image, input.parameters.repos)
+                msg := sprintf("container <%v> has an invalid image repo <%v>", [container.name, container.image])
+              }
 
-        any_prefix(image, prefixes) if {
-          some prefix in prefixes
-          startswith(image, prefix)
-        }
+              any_prefix(image, prefixes) if {
+                some prefix in prefixes
+                startswith(image, prefix)
+              }

@@ -4,6 +4,7 @@ set -euo pipefail
 VERSIONS="${VERSIONS:-1.34,1.35,1.36,1.37}"
 REWRITE_ROOT="/mnt/c/Users/jacob/projects/m9sweeper/rewrite"
 TARGET_DIR="/home/jacob/.m9-target"
+E2E_API_KEY="m9s_k3se2e.supersecretkey1234567890"
 
 systemctl start docker || true
 cd "$REWRITE_ROOT"
@@ -24,7 +25,7 @@ cat > "$BUILD_CTX/Dockerfile.dash.local" <<'EOF'
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY m9-dash /m9-dash
 USER 1050:1050
-EXPOSE 3000
+EXPOSE 3000 8443
 ENTRYPOINT ["/m9-dash"]
 CMD ["serve"]
 EOF
@@ -32,10 +33,10 @@ EOF
 cat > "$BUILD_CTX/Dockerfile.trawler.local" <<'EOF'
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY trivy /usr/local/bin/trivy
-COPY m9-trawler /usr/local/bin/m9-trawler
+COPY m9-trawler /m9-trawler
 ENV TRIVY_CACHE_DIR=/tmp/trivy-cache
 USER 1050:1050
-ENTRYPOINT ["/usr/local/bin/m9-trawler"]
+ENTRYPOINT ["/m9-trawler"]
 CMD ["listen"]
 EOF
 
@@ -43,6 +44,10 @@ echo "=== Step 2: Packaging distroless container images ==="
 DOCKER_BUILDKIT=0 docker build -q -t ghcr.io/m9sweeper/dash:local -f "$BUILD_CTX/Dockerfile.dash.local" "$BUILD_CTX"
 DOCKER_BUILDKIT=0 docker build -q -t ghcr.io/m9sweeper/trawler:local -f "$BUILD_CTX/Dockerfile.trawler.local" "$BUILD_CTX"
 docker images --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}" | grep -E "REPOSITORY|m9sweeper"
+
+# Ensure OPA Gatekeeper Helm repo is available
+helm repo add gatekeeper https://open-policy-agent.github.io/gatekeeper/charts >/dev/null 2>&1 || true
+helm repo update gatekeeper >/dev/null 2>&1 || true
 
 IFS=',' read -ra VER_LIST <<< "$VERSIONS"
 for ver in "${VER_LIST[@]}"; do
@@ -59,10 +64,9 @@ for ver in "${VER_LIST[@]}"; do
   CLUSTER="m9-e2e-${ver//./-}"
   echo ""
   echo "=================================================================="
-  echo ">>> LIVE K3S E2E: Kubernetes v${ver} (rancher/k3s:${TAG}) <<<"
+  echo ">>> LIVE K3S FULL-CLUSTER E2E: Kubernetes v${ver} (rancher/k3s:${TAG}) <<<"
   echo "=================================================================="
 
-  # Clean uninstall of any existing cluster, then fresh install
   k3d cluster delete "${CLUSTER}" >/dev/null 2>&1 || true
   k3d cluster create "${CLUSTER}" --image "rancher/k3s:${TAG}" --no-lb --wait
 
@@ -73,26 +77,38 @@ for ver in "${VER_LIST[@]}"; do
 
   helm upgrade --install m9sweeper "$REWRITE_ROOT/charts/m9sweeper" \
     --namespace m9sweeper-system \
+    --set global.apiKey="$E2E_API_KEY" \
     --set dash.image.tag=local \
     --set dash.image.pullPolicy=Never \
     --set trawler.image.tag=local \
     --set trawler.image.pullPolicy=Never \
     --set dash.validatingWebhook.enabled=true \
+    --set dash.falco.bulkhead=true \
     --set trivyK8s.enabled=true
 
-  echo "[v${ver}] Waiting for m9sweeper-postgres and m9sweeper-dash to become 1/1 Ready..."
+  echo "[v${ver}] Waiting for Postgres, Dash, Falco Bulkhead, and Trawler pods..."
   kubectl -n m9sweeper-system rollout status deployment/m9sweeper-postgres --timeout=120s
   kubectl -n m9sweeper-system rollout status deployment/m9sweeper-dash --timeout=180s
+  kubectl -n m9sweeper-system rollout status deployment/m9sweeper-dash-falco --timeout=120s
+  kubectl -n m9sweeper-system rollout status deployment/m9sweeper-trawler --timeout=120s
   kubectl -n m9sweeper-system get pods -o wide
 
-  # Verify in-cluster K8s API sync (namespaces & pods) works from inside the pod!
+  # 1. Verify in-cluster K8s API sync (namespaces & pods)
   DASH_POD=$(kubectl -n m9sweeper-system get pod -l app.kubernetes.io/name=m9-dash -o jsonpath='{.items[0].metadata.name}')
-  echo "[v${ver}] Running live in-cluster cluster:sync against K8s API..."
+  echo "[v${ver}] 1/6 Running live in-cluster cluster:sync + demo:seed..."
   kubectl -n m9sweeper-system exec "$DASH_POD" -- /m9-dash cli cluster:sync
+  kubectl -n m9sweeper-system exec "$DASH_POD" -- /m9-dash cli demo:seed
 
-  # Port-forward m9sweeper-dash service to localhost:3000 and run Playwright E2E!
+  # Port-forward Dash (:3000) and Falco Bulkhead (:3001)
   kubectl -n m9sweeper-system port-forward svc/m9sweeper-dash 3000:3000 > /tmp/pf.log 2>&1 &
   PF_PID=$!
+  kubectl -n m9sweeper-system port-forward svc/m9sweeper-dash-falco 3001:3000 > /tmp/pf-falco.log 2>&1 &
+  PF_FALCO_PID=$!
+
+  cleanup_pf() {
+    kill "$PF_PID" "$PF_FALCO_PID" 2>/dev/null || true
+    wait "$PF_PID" "$PF_FALCO_PID" 2>/dev/null || true
+  }
 
   for i in $(seq 1 20); do
     if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
@@ -102,15 +118,124 @@ for ver in "${VER_LIST[@]}"; do
     sleep 1
   done
 
-  echo "[v${ver}] Running full Playwright E2E suite against live K8s ${TAG}..."
+  # 2. Verify REAL Kubernetes ValidatingWebhookConfiguration over Rustls HTTPS (:443 -> :8443)!
+  echo "[v${ver}] 2/6 Testing REAL kube-apiserver ValidatingWebhookConfiguration over HTTPS..."
+  curl -fsS -X PUT http://127.0.0.1:3000/api/clusters/1/activate-webhook \
+    -H "Authorization: Bearer $E2E_API_KEY" \
+    -H "Content-Type: application/json" \
+    -d '{"value":true}' >/dev/null
+
+  set +e
+  WEBHOOK_OUT=$(kubectl run m9-webhook-test-blocked --image=docker.io/library/never-scanned-image:9.9.9 --restart=Never 2>&1)
+  WEBHOOK_RC=$?
+  set -e
+  echo "[v${ver}] kubectl run exit=$WEBHOOK_RC output: $WEBHOOK_OUT"
+  if [[ "$WEBHOOK_RC" -eq 0 ]] || ! echo "$WEBHOOK_OUT" | grep -qi "Blocked by m9sweeper"; then
+    echo "ERROR: Real K8s ValidatingWebhookConfiguration did NOT block unscanned pod!"
+    cleanup_pf
+    exit 1
+  fi
+  echo "[v${ver}] REAL K8s ValidatingWebhookConfiguration over Rustls HTTPS BLOCKED unscanned pod!"
+
+  # Restore webhook to disabled for clean subsequent tests
+  curl -fsS -X PUT http://127.0.0.1:3000/api/clusters/1/activate-webhook \
+    -H "Authorization: Bearer $E2E_API_KEY" \
+    -H "Content-Type: application/json" \
+    -d '{"value":false}' >/dev/null
+
+  # 3. Verify REAL in-cluster m9-trawler Trivy scan!
+  echo "[v${ver}] 3/6 Queueing real image (docker.io/library/alpine:3.21) for in-cluster m9-trawler Trivy scan..."
+  IMG_ID=$(curl -fsS -X POST http://127.0.0.1:3000/api/clusters/1/images \
+    -H "Authorization: Bearer $E2E_API_KEY" \
+    -H "Content-Type: application/json" \
+    -d '{"url":"docker.io","name":"library/alpine","tag":"3.21"}' | jq -r '.id')
+  SCANNED_OK=0
+  for i in $(seq 1 45); do
+    LAST_SCANNED=$(curl -fsS "http://127.0.0.1:3000/api/clusters/1/images/${IMG_ID}" \
+      -H "Authorization: Bearer $E2E_API_KEY" | jq -r '.lastScanned // ""')
+    if [[ -n "$LAST_SCANNED" ]]; then
+      SCANNED_OK=1
+      echo "[v${ver}] REAL m9-trawler Trivy scan completed for alpine:3.21 at $LAST_SCANNED!"
+      break
+    fi
+    sleep 2
+  done
+  if [[ "$SCANNED_OK" -ne 1 ]]; then
+    echo "WARNING: m9-trawler did not finish scanning alpine:3.21 within 90s; trawler logs:"
+    kubectl -n m9sweeper-system logs deployment/m9sweeper-trawler --tail=40 || true
+    cleanup_pf
+    exit 1
+  fi
+
+  # 4. Verify REAL Falco Bulkhead (m9sweeper-dash-falco) isolation + ?key= ingestion!
+  echo "[v${ver}] 4/6 Testing REAL Falco Bulkhead (SERVER_MODE=falco-only)..."
+  BULKHEAD_404=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3001/api/clusters)
+  if [[ "$BULKHEAD_404" != "404" ]]; then
+    echo "ERROR: Expected 404 on Falco bulkhead /api/clusters, got $BULKHEAD_404"
+    cleanup_pf
+    exit 1
+  fi
+  curl -fsS -X POST "http://127.0.0.1:3001/api/falco/1/create?key=${E2E_API_KEY}" \
+    -H "Content-Type: application/json" \
+    -d '{"rule":"K3s Bulkhead Runtime Alert","priority":"Critical","output":"Live k3s bulkhead test","output_fields":{"k8s.ns.name":"m9sweeper-system","k8s.pod.name":"m9sweeper-dash","container.image.repository":"ghcr.io/m9sweeper/dash"}}' >/dev/null
+  echo "[v${ver}] REAL Falco Bulkhead isolated control plane (404) & ingested live event!"
+
+  # 5. Verify REAL OPA Gatekeeper installation + ConstraintTemplate + Constraint CRUD!
+  echo "[v${ver}] 5/6 Installing REAL OPA Gatekeeper in k3s and testing ConstraintTemplate + Constraint..."
+  helm upgrade --install gatekeeper gatekeeper/gatekeeper \
+    --namespace gatekeeper-system --create-namespace \
+    --set replicas=1 --set audit.replicas=0 \
+    --set controllerManager.resources.requests.cpu=50m \
+    --set controllerManager.resources.requests.memory=128Mi \
+    --wait --timeout=180s
+
+  GK_INSTALLED=$(curl -fsS http://127.0.0.1:3000/api/clusters/1/gatekeeper \
+    -H "Authorization: Bearer $E2E_API_KEY" | jq -r '.installed')
+  if [[ "$GK_INSTALLED" != "true" ]]; then
+    echo "ERROR: m9-dash did not detect installed OPA Gatekeeper!"
+    cleanup_pf
+    exit 1
+  fi
+
+  BP_YAML=$(curl -fsS http://127.0.0.1:3000/api/clusters/1/gatekeeper/constraint-template-blueprints \
+    -H "Authorization: Bearer $E2E_API_KEY" | jq -r '.[] | select(.name=="k8srequiredlabels") | .yaml')
+  curl -fsS -X POST http://127.0.0.1:3000/api/clusters/1/gatekeeper/constraint-templates \
+    -H "Authorization: Bearer $E2E_API_KEY" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg yaml "$BP_YAML" '{yaml: $yaml}')" >/dev/null
+  kubectl get constrainttemplate k8srequiredlabels >/dev/null
+  # Wait for Gatekeeper controller to register the K8sRequiredLabels CRD
+  CRD_OK=0
+  for i in $(seq 1 45); do
+    if kubectl get crd k8srequiredlabels.constraints.gatekeeper.sh >/dev/null 2>&1; then
+      CRD_OK=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$CRD_OK" -ne 1 ]]; then
+    echo "ERROR: Gatekeeper did not register k8srequiredlabels CRD in time"
+    cleanup_pf
+    exit 1
+  fi
+  sleep 2
+  curl -fsS -X POST http://127.0.0.1:3000/api/clusters/1/gatekeeper/constraint-templates/k8srequiredlabels/constraints \
+    -H "Authorization: Bearer $E2E_API_KEY" \
+    -H "Content-Type: application/json" \
+    -d '{"name":"m9-e2e-labels","kind":"K8sRequiredLabels","enforcementAction":"dryrun","parameters":{"labels":["app"]}}' >/dev/null
+  kubectl get k8srequiredlabels m9-e2e-labels >/dev/null
+  curl -fsS -X DELETE http://127.0.0.1:3000/api/clusters/1/gatekeeper/constraint-templates/k8srequiredlabels/constraints/m9-e2e-labels \
+    -H "Authorization: Bearer $E2E_API_KEY" >/dev/null
+  echo "[v${ver}] REAL OPA Gatekeeper CRD discovery + ConstraintTemplate deploy + Constraint create/delete PASSED!"
+
+  # 6. Full 18-test Playwright Chromium E2E suite against live in-cluster Dash!
+  echo "[v${ver}] 6/6 Running full Playwright E2E suite against live K8s ${TAG}..."
   (cd "$REWRITE_ROOT/tests/e2e" && M9_BASE_URL=http://127.0.0.1:3000 npx playwright test --reporter=list)
 
-  kill "$PF_PID" 2>/dev/null || true
-  wait "$PF_PID" 2>/dev/null || true
-
+  cleanup_pf
   echo "[v${ver}] Cleanly uninstalling k3s cluster ${CLUSTER}..."
   k3d cluster delete "${CLUSTER}" >/dev/null 2>&1
-  echo ">>> [v${ver}] LIVE K3S DEPLOY + CLUSTER SYNC + PLAYWRIGHT E2E PASSED! <<<"
+  echo ">>> [v${ver}] LIVE K3S FULL-CLUSTER E2E PASSED (Webhook + Trawler + Falco Bulkhead + Gatekeeper + Playwright)! <<<"
 done
 
 echo ""

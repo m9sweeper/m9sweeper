@@ -16,3 +16,9 @@ spec:
       port: 3000
       targetPort: http
       protocol: TCP
+    {{- if .Values.dash.validatingWebhook.enabled }}
+    - name: https
+      port: 443
+      targetPort: https
+      protocol: TCP
+    {{- end }}

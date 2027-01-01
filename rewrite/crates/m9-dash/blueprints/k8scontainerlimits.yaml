@@ -19,18 +19,21 @@ spec:
               type: string
   targets:
     - target: admission.k8s.gatekeeper.sh
-      rego: |
-        package k8scontainerlimits
-        import rego.v1
+      code:
+        - engine: Rego
+          source:
+            version: "v1"
+            rego: |
+              package k8scontainerlimits
 
-        violation contains {"msg": msg} if {
-          some container in input.review.object.spec.containers
-          not container.resources.limits.cpu
-          msg := sprintf("container <%v> has no CPU limit", [container.name])
-        }
+              violation contains {"msg": msg} if {
+                some container in input.review.object.spec.containers
+                not container.resources.limits.cpu
+                msg := sprintf("container <%v> has no CPU limit", [container.name])
+              }
 
-        violation contains {"msg": msg} if {
-          some container in input.review.object.spec.containers
-          not container.resources.limits.memory
-          msg := sprintf("container <%v> has no memory limit", [container.name])
-        }
+              violation contains {"msg": msg} if {
+                some container in input.review.object.spec.containers
+                not container.resources.limits.memory
+                msg := sprintf("container <%v> has no memory limit", [container.name])
+              }
