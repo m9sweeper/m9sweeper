@@ -6,17 +6,20 @@ use sqlx::{PgPool, Row};
 
 use crate::error::AppResult;
 
+/// Escapes Prometheus exposition label values (`\`, `"`, `\n`).
 fn esc_label(v: &str) -> String {
     v.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
 }
 
+/// Emits `# HELP` and `# TYPE <name> gauge` headers for a Prometheus metric family.
 fn write_gauge_header(buf: &mut String, name: &str, help: &str) {
     let _ = writeln!(buf, "# HELP {name} {help}");
     let _ = writeln!(buf, "# TYPE {name} gauge");
 }
 
+/// Renders lightweight process & PostgreSQL `scan_jobs` queue depth gauges (`/api/v1/metrics`).
 pub async fn render_process_metrics(pool: &PgPool) -> AppResult<String> {
     let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_jobs WHERE status = 'queued'")
         .fetch_one(pool)

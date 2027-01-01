@@ -1,3 +1,5 @@
+//! Shared Axum application state (`AppState`) and bounded in-memory brute-force rate limiter.
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -12,7 +14,8 @@ const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
 const MAX_LOGIN_FAILURES: usize = 10;
 const MAX_TRACKED_KEYS: usize = 4096;
 
-/// Bounded in-memory sliding-window brute-force guard for interactive login endpoints.
+/// Bounded in-memory sliding-window brute-force guard for interactive login endpoints
+/// (allows up to 10 failures per normalized identity within 15 minutes).
 #[derive(Default)]
 pub struct LoginRateLimiter {
     attempts: Mutex<HashMap<String, Vec<Instant>>>,

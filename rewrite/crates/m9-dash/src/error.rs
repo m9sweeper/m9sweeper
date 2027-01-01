@@ -1,3 +1,5 @@
+//! Unified HTTP error envelope (`{ "error": { "code", "message" } }`) and SQLx error mapping.
+
 use std::fmt;
 
 use axum::{
@@ -7,6 +9,7 @@ use axum::{
 };
 use serde::Serialize;
 
+/// Domain error type converted into structured JSON HTTP responses via [`IntoResponse`].
 #[derive(Debug)]
 pub enum AppError {
     BadRequest(String),

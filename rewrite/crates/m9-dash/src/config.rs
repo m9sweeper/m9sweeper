@@ -1,17 +1,24 @@
+//! Environment-driven runtime configuration for `m9-dash` (Full control plane or Falco Bulkhead mode).
+
 use std::env;
 
+/// Operating mode selected via `M9_SERVER_MODE` / `SERVER_MODE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerMode {
+    /// Complete control plane: UI, docs, auth, cluster/scanning APIs, admission webhook, and Falco.
     Full,
+    /// Isolated Falco bulkhead: exposes only `/api/health`, `/api/info`, `/api/v1/metrics`, and `/api/falco/*`.
     FalcoOnly,
 }
 
+/// Fail-closed (`Deny`) vs fail-open (`Allow`) fallback when the admission webhook cannot look up a cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionDefaultAction {
     Deny,
     Allow,
 }
 
+/// Parsed server configuration populated once at startup via [`AppConfig::from_env`].
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub host: String,

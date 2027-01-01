@@ -1,3 +1,9 @@
+//! Security reporting, CSV exports, multi-cluster vulnerability drift diffs,
+//! SARIF 2.1.0 export, and 5-section printable Security Audit Report routes.
+//!
+//! All reporting routes enforce `user.require_human()?` so machine service keys
+//! cannot exfiltrate org-wide vulnerability reports.
+
 use axum::{
     Json, Router,
     extract::{Query, State},

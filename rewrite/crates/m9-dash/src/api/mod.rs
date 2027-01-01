@@ -1,3 +1,11 @@
+//! Top-level Axum HTTP router assembly for `m9-dash`.
+//!
+//! Assembles either:
+//! - **Full mode (`ServerMode::Full`):** All control-plane REST APIs, `/auth/*`, OpenAPI 3.1,
+//!   embedded `/docs/` site, and SPA fallback, wrapped with [`security_middleware`].
+//! - **Bulkhead mode (`ServerMode::FalcoOnly`):** Strictly `/api/health`, `/api/info`,
+//!   `/api/v1/metrics`, and `/api/falco/*` so high-volume Falco ingestion cannot impact control-plane pods.
+
 use axum::{
     Json, Router,
     extract::State,

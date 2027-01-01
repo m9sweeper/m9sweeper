@@ -1,3 +1,6 @@
+//! `m9-dash`: Unified Rust control plane, HTTPS Validating Admission Webhook,
+//! embedded Svelte 5 SPA + documentation server, and administrative CLI (`m9-dash cli <cmd>`).
+
 mod api;
 mod auth;
 mod cli;

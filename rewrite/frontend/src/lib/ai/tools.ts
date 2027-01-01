@@ -1,3 +1,10 @@
+/**
+ * AI Security Copilot Tool Registry & System Prompt Builder.
+ *
+ * Strictly separates Tier-1 read-only inspection tools (`READ_TOOLS`, auto-executed)
+ * from Tier-2 mutating action builders (`ACTION_TOOLS`, strictly plan-gated and never
+ * invoked without explicit human approval).
+ */
 import { api } from '../api/client';
 import type { ActionPlanStep, RiskLevel } from './types';
 

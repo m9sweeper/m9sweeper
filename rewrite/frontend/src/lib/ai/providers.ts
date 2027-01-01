@@ -1,3 +1,12 @@
+/**
+ * 100% In-Browser LLM Provider Registry & Direct SSE/WebGPU Streaming Drivers.
+ *
+ * Supports 6 providers with zero backend proxy and zero runtime npm dependencies:
+ * - WebLLM (lazy dynamic ESM WebGPU loader — 0 bytes fetched until selected)
+ * - OpenRouter (defaults to `openrouter/free` with live `:free` discovery)
+ * - Ollama (direct local OpenAI-compatible SSE + `/api/tags` model discovery)
+ * - Google Gemini, Anthropic Claude, and OpenAI (direct browser SSE streaming)
+ */
 import type { AiProviderId, ChatMessage, ProviderConfig, StreamCallbacks } from './types';
 
 export interface ProviderMeta {

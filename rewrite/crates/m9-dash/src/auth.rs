@@ -1,3 +1,11 @@
+//! Axum `AuthUser` request extractor, RBAC authority guards, and immutable `audit_logs` writer.
+//!
+//! Supported authentication credentials (evaluated in strict precedence order):
+//! 1. `X-API-Key: m9s_<prefix>.<secret>` header
+//! 2. `Authorization: Bearer <api_key_or_session_token>` header
+//! 3. `?key=` query string strictly restricted to `POST` legacy webhook ingestion paths
+//! 4. `m9_session` HttpOnly browser session cookie
+
 use axum::{
     extract::{FromRequestParts, Query},
     http::{HeaderMap, Method, header, request::Parts},

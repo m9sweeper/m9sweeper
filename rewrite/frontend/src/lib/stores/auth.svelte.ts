@@ -1,3 +1,6 @@
+/**
+ * Svelte 5 reactive authentication & RBAC helper store backed by `m9_session` HttpOnly cookies.
+ */
 import { apiRequest } from '../api/client';
 
 export type Authority =

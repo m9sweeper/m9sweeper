@@ -1,3 +1,12 @@
+/**
+ * Svelte 5 reactive state machine for the Right-Docked In-Browser AI Security Copilot.
+ *
+ * Enforces the two-tier Human-in-the-Loop (HITL) safety architecture:
+ * - Tier 1 (`m9-tool` blocks): read-only analysis tools auto-executed up to `MAX_READ_HOPS` (5) times.
+ * - Tier 2 (`m9-plan` blocks): mutating actions strictly gated behind explicit user review,
+ *   per-step checkboxes, client RBAC pre-flight, and server-side RBAC + `audit_logs` enforcement.
+ * - Provider settings and API keys are stored strictly in browser `localStorage` (or `sessionStorage`).
+ */
 import { api } from '../api/client';
 import { auth } from './auth.svelte';
 import { toast } from './toast.svelte';

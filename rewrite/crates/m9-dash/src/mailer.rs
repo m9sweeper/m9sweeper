@@ -1,3 +1,5 @@
+//! Outbound HTML email delivery supporting SendGrid HTTP v3 and pure-Rust SMTP (`lettre`).
+
 use std::sync::Arc;
 
 use lettre::{
@@ -8,6 +10,7 @@ use serde_json::json;
 
 use crate::config::AppConfig;
 
+/// Dual-transport email dispatcher (prefers SendGrid when `SENDGRID_API_KEY` is set, else SMTP).
 #[derive(Clone)]
 pub struct Mailer {
     config: Arc<AppConfig>,
