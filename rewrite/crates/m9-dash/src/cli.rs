@@ -284,6 +284,24 @@ pub async fn seed_demo_data(pool: &PgPool) -> AppResult<()> {
     .execute(pool)
     .await;
 
+    let _ = sqlx::query(
+        "INSERT INTO kubernetes_namespaces (cluster_id, name, k8s_uid, compliant)
+         VALUES ($1, 'm9sweeper-system', 'demo-ns-uid-1', TRUE)
+         ON CONFLICT (cluster_id, name) DO NOTHING",
+    )
+    .bind(cid)
+    .execute(pool)
+    .await;
+
+    let _ = sqlx::query(
+        "INSERT INTO kubernetes_pods (cluster_id, namespace, name, pod_uid, pod_status, compliant)
+         VALUES ($1, 'm9sweeper-system', 'm9sweeper-dash-0', 'demo-pod-uid-1', 'Running', TRUE)
+         ON CONFLICT (cluster_id, namespace, name) DO NOTHING",
+    )
+    .bind(cid)
+    .execute(pool)
+    .await;
+
     Ok(())
 }
 

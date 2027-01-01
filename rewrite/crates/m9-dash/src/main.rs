@@ -241,9 +241,24 @@ mod tests {
             ("GET", "/api/reports/vulnerability-export"),
             ("GET", "/api/reports/worst-images"),
             ("GET", "/api/reports/security-audit-report"),
+            ("GET", "/api/scanners"),
+            ("POST", "/api/scanners"),
+            ("POST", "/api/clusters/1/images/scan-all"),
+            (
+                "DELETE",
+                "/api/clusters/1/gatekeeper/constraint-templates/k8srequiredlabels",
+            ),
+            (
+                "GET",
+                "/api/clusters/1/gatekeeper/constraint-templates/k8srequiredlabels/constraints",
+            ),
             (
                 "POST",
                 "/api/clusters/1/gatekeeper/constraint-templates/k8srequiredlabels/constraints",
+            ),
+            (
+                "DELETE",
+                "/api/clusters/1/gatekeeper/constraint-templates/k8srequiredlabels/constraints/c1",
             ),
         ] {
             let resp = app

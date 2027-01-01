@@ -194,7 +194,7 @@ async fn claim_scan_job(
     let row = sqlx::query(
         "WITH next_job AS (
             SELECT id FROM scan_jobs
-            WHERE (status = 'pending' AND available_at <= NOW())
+            WHERE (status IN ('queued', 'failed') AND next_run_at <= NOW())
                OR (status = 'running' AND locked_until < NOW())
             ORDER BY priority DESC, created_at ASC
             FOR UPDATE SKIP LOCKED
@@ -203,7 +203,7 @@ async fn claim_scan_job(
         UPDATE scan_jobs j
         SET status = 'running',
             attempts = j.attempts + 1,
-            locked_by = $1,
+            worker_id = $1,
             locked_until = NOW() + INTERVAL '5 minutes',
             updated_at = NOW()
         FROM next_job
@@ -235,7 +235,7 @@ async fn heartbeat_scan_job(
     user.require_any(&[Authority::Trawler, Authority::SuperAdmin])?;
     let res = sqlx::query(
         "UPDATE scan_jobs SET locked_until = NOW() + INTERVAL '5 minutes', updated_at = NOW()
-         WHERE id = $1 AND locked_by = $2 AND status = 'running'",
+         WHERE id = $1 AND worker_id = $2 AND status = 'running'",
     )
     .bind(job_id)
     .bind(&body.worker_id)
@@ -257,7 +257,7 @@ async fn complete_scan_job(
     let mut tx = state.db.begin().await?;
     let row = sqlx::query(
         "UPDATE scan_jobs SET status = 'completed', updated_at = NOW()
-         WHERE id = $1 AND locked_by = $2 AND status = 'running'
+         WHERE id = $1 AND worker_id = $2 AND status = 'running'
          RETURNING image_id",
     )
     .bind(job_id)
@@ -288,8 +288,8 @@ async fn complete_scan_job(
 
     let scan_result_id: i64 = sqlx::query_scalar(
         "INSERT INTO image_scan_results
-            (image_id, scanner_name, summary, policy_status, critical_issues, major_issues, medium_issues, low_issues, negligible_issues, started_at, finished_at)
-         VALUES ($1, 'TRIVY', $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
+            (image_id, summary, policy_status, critical_issues, major_issues, medium_issues, low_issues, negligible_issues, started_at, finished_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
          RETURNING id",
     )
     .bind(image_id)
@@ -340,11 +340,11 @@ async fn fail_scan_job(
     user.require_any(&[Authority::Trawler, Authority::SuperAdmin])?;
     sqlx::query(
         "UPDATE scan_jobs
-         SET status = CASE WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'pending' END,
-             available_at = NOW() + INTERVAL '2 minutes',
+         SET status = CASE WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'failed' END,
+             next_run_at = NOW() + INTERVAL '2 minutes',
              last_error = $1,
              updated_at = NOW()
-         WHERE id = $2 AND locked_by = $3",
+         WHERE id = $2 AND worker_id = $3",
     )
     .bind(&body.error)
     .bind(job_id)
@@ -1090,6 +1090,168 @@ async fn delete_registry(
     Ok(Json(json!({ "deleted": true })))
 }
 
+async fn scan_all_cluster_images(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(cluster_id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    let rows = sqlx::query(
+        "SELECT id, url, name, tag FROM images WHERE cluster_id = $1 AND deleted_at IS NULL LIMIT 500",
+    )
+    .bind(cluster_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut queued = 0usize;
+    for r in rows {
+        let img_id: i64 = r.try_get("id")?;
+        let full_ref = format!(
+            "{}/{}:{}",
+            r.try_get::<String, _>("url")?,
+            r.try_get::<String, _>("name")?,
+            r.try_get::<String, _>("tag")?
+        );
+        let _ = sqlx::query("UPDATE images SET scan_queued = TRUE WHERE id = $1")
+            .bind(img_id)
+            .execute(&state.db)
+            .await;
+        let _ = sqlx::query(
+            "INSERT INTO scan_jobs (cluster_id, image_id, payload, priority) VALUES ($1, $2, $3, 5) ON CONFLICT DO NOTHING",
+        )
+        .bind(cluster_id)
+        .bind(img_id)
+        .bind(json!({ "imageRef": full_ref }))
+        .execute(&state.db)
+        .await;
+        queued += 1;
+    }
+    Ok(Json(json!({ "clusterId": cluster_id, "queued": queued })))
+}
+
+async fn list_scanners(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> AppResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT id, policy_id, name, type, enabled, required, vulnerability_settings
+         FROM scanners WHERE deleted_at IS NULL ORDER BY id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<i64, _>("id")?,
+            "policyId": r.try_get::<i64, _>("policy_id")?,
+            "name": r.try_get::<String, _>("name")?,
+            "scannerType": r.try_get::<String, _>("type")?,
+            "enabled": r.try_get::<bool, _>("enabled")?,
+            "required": r.try_get::<bool, _>("required")?,
+            "vulnerabilitySettings": r.try_get::<Value, _>("vulnerability_settings")?,
+        }));
+    }
+    Ok(Json(out))
+}
+
+async fn list_policy_scanners(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Path(policy_id): Path<i64>,
+) -> AppResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT id, policy_id, name, type, enabled, required, vulnerability_settings
+         FROM scanners WHERE policy_id = $1 AND deleted_at IS NULL ORDER BY id",
+    )
+    .bind(policy_id)
+    .fetch_all(&state.db)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<i64, _>("id")?,
+            "policyId": r.try_get::<i64, _>("policy_id")?,
+            "name": r.try_get::<String, _>("name")?,
+            "scannerType": r.try_get::<String, _>("type")?,
+            "enabled": r.try_get::<bool, _>("enabled")?,
+            "required": r.try_get::<bool, _>("required")?,
+            "vulnerabilitySettings": r.try_get::<Value, _>("vulnerability_settings")?,
+        }));
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StandaloneScannerReq {
+    policy_id: i64,
+    name: String,
+    #[serde(default = "default_trivy")]
+    scanner_type: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_true")]
+    required: bool,
+    #[serde(default)]
+    vulnerability_settings: Value,
+}
+
+async fn create_scanner(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<StandaloneScannerReq>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO scanners (policy_id, name, type, enabled, required, vulnerability_settings)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+    )
+    .bind(body.policy_id)
+    .bind(body.name.trim())
+    .bind(&body.scanner_type)
+    .bind(body.enabled)
+    .bind(body.required)
+    .bind(&body.vulnerability_settings)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn update_scanner(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+    Json(body): Json<StandaloneScannerReq>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    sqlx::query(
+        "UPDATE scanners SET name = $1, type = $2, enabled = $3, required = $4, vulnerability_settings = $5, updated_at = NOW()
+         WHERE id = $6 AND deleted_at IS NULL",
+    )
+    .bind(body.name.trim())
+    .bind(&body.scanner_type)
+    .bind(body.enabled)
+    .bind(body.required)
+    .bind(&body.vulnerability_settings)
+    .bind(id)
+    .execute(&state.db)
+    .await?;
+    Ok(Json(json!({ "id": id, "updated": true })))
+}
+
+async fn delete_scanner(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    sqlx::query("UPDATE scanners SET deleted_at = NOW() WHERE id = $1")
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/trawler/jobs/claim", post(claim_scan_job))
@@ -1105,6 +1267,16 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/clusters/{clusterId}/images",
             get(list_cluster_images).post(add_cluster_image),
+        )
+        .route(
+            "/api/clusters/{clusterId}/images/scan-all",
+            post(scan_all_cluster_images),
+        )
+        .route("/api/scanners", get(list_scanners).post(create_scanner))
+        .route("/api/scanners/policy/{policyId}", get(list_policy_scanners))
+        .route(
+            "/api/scanners/{id}",
+            axum::routing::put(update_scanner).delete(delete_scanner),
         )
         .route(
             "/api/clusters/{clusterId}/images/{imageId}",

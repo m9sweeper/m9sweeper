@@ -291,6 +291,84 @@ async fn ingest_falco_event(
     .fetch_one(&state.db)
     .await?;
 
+    // Check silence rules & cluster alert throttling
+    let silenced: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM falco_rules WHERE deleted_at IS NULL AND action = 'silence' AND falco_rule = $1)",
+    )
+    .bind(rule)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(false);
+
+    if !silenced
+        && let Ok(Some(setting)) = sqlx::query(
+            "SELECT send_notification_anomaly, anomaly_frequency_days, email_list, severity_level
+             FROM falco_settings WHERE cluster_id = $1 AND send_notification_anomaly = TRUE",
+        )
+        .bind(cluster_id)
+        .fetch_optional(&state.db)
+        .await
+    {
+        let freq_days: i32 = setting.try_get("anomaly_frequency_days").unwrap_or(1);
+        let levels_val: Value = setting
+            .try_get("severity_level")
+            .unwrap_or_else(|_| json!([]));
+        let levels: Vec<String> = levels_val
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let email_list: String = setting.try_get("email_list").unwrap_or_default();
+        let level_matches =
+            levels.is_empty() || levels.iter().any(|l| l.eq_ignore_ascii_case(priority));
+        if level_matches {
+            let recently_sent: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM falco_email
+                    WHERE cluster_id = $1 AND anomaly_signature = $2
+                      AND sent_at > NOW() - ($3 || ' days')::INTERVAL
+                )",
+            )
+            .bind(cluster_id)
+            .bind(&sig)
+            .bind(freq_days)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(false);
+
+            if !recently_sent {
+                for recipient in email_list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let link = format!(
+                        "{}/private/clusters/{cluster_id}/falco",
+                        state.config.base_url.trim_end_matches('/')
+                    );
+                    let _ = state
+                        .mailer
+                        .send_html(
+                            recipient,
+                            &format!("[m9sweeper Falco {priority}] {rule}"),
+                            &format!("<p><strong>Rule:</strong> {rule}</p><p><strong>Pod:</strong> {namespace}/{container}</p><p>{output}</p><p><a href=\"{link}\">View in m9sweeper</a></p>"),
+                        )
+                        .await;
+                }
+                let _ = sqlx::query(
+                    "INSERT INTO falco_email (cluster_id, anomaly_signature, sent_at) VALUES ($1, $2, NOW())",
+                )
+                .bind(cluster_id)
+                .bind(&sig)
+                .execute(&state.db)
+                .await;
+            }
+        }
+    }
+
     Ok(Json(json!({ "id": id, "anomalySignature": sig })))
 }
 
@@ -358,7 +436,7 @@ async fn get_falco_settings(
         "anomalyFrequencyDays": r.try_get::<i32, _>("anomaly_frequency_days")?,
         "whoToNotify": r.try_get::<String, _>("who_to_notify")?,
         "emailList": r.try_get::<String, _>("email_list")?,
-        "severityLevel": r.try_get::<Vec<String>, _>("severity_level")?,
+        "severityLevel": r.try_get::<Value, _>("severity_level")?,
     })))
 }
 
@@ -385,7 +463,7 @@ async fn save_falco_settings(
     .bind(body.anomaly_frequency_days)
     .bind(&body.who_to_notify)
     .bind(&body.email_list)
-    .bind(&body.severity_level)
+    .bind(json!(&body.severity_level))
     .execute(&state.db)
     .await?;
     record_audit(
@@ -586,6 +664,67 @@ async fn deploy_gatekeeper_template(
     )
     .await;
     Ok(Json(created))
+}
+
+async fn delete_gatekeeper_template(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((cluster_id, template_name)): Path<(i64, String)>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    let k8s = cluster_k8s_client(&state, cluster_id).await?;
+    let ver = k8s
+        .discover_gatekeeper_template_version()
+        .await
+        .ok_or_else(|| {
+            AppError::BadRequest("OPA Gatekeeper CRDs not installed in cluster".into())
+        })?;
+    let path = format!("/apis/templates.gatekeeper.sh/{ver}/constrainttemplates/{template_name}");
+    k8s.delete(&path).await?;
+    record_audit(
+        &state.db,
+        "gatekeeper_template",
+        Some(cluster_id),
+        "delete",
+        Some(user.id),
+        json!({ "name": template_name }),
+    )
+    .await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn list_gatekeeper_constraints(
+    State(state): State<AppState>,
+    _user: AuthUser,
+    Path((cluster_id, template_name)): Path<(i64, String)>,
+) -> AppResult<Json<Vec<Value>>> {
+    let k8s = cluster_k8s_client(&state, cluster_id).await?;
+    let plural = template_name.to_ascii_lowercase();
+    let path = format!("/apis/constraints.gatekeeper.sh/v1beta1/{plural}");
+    let items = k8s.list_paginated(&path, 200).await.unwrap_or_default();
+    Ok(Json(items))
+}
+
+async fn delete_gatekeeper_constraint(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((cluster_id, template_name, constraint_name)): Path<(i64, String, String)>,
+) -> AppResult<Json<Value>> {
+    user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
+    let k8s = cluster_k8s_client(&state, cluster_id).await?;
+    let plural = template_name.to_ascii_lowercase();
+    let path = format!("/apis/constraints.gatekeeper.sh/v1beta1/{plural}/{constraint_name}");
+    k8s.delete(&path).await?;
+    record_audit(
+        &state.db,
+        "gatekeeper_constraint",
+        Some(cluster_id),
+        "delete",
+        Some(user.id),
+        json!({ "template": template_name, "name": constraint_name }),
+    )
+    .await;
+    Ok(Json(json!({ "deleted": true })))
 }
 
 async fn create_gatekeeper_constraint(
@@ -816,8 +955,16 @@ pub fn router() -> Router<AppState> {
             post(deploy_gatekeeper_template),
         )
         .route(
+            "/api/clusters/{clusterId}/gatekeeper/constraint-templates/{templateName}",
+            axum::routing::delete(delete_gatekeeper_template),
+        )
+        .route(
             "/api/clusters/{clusterId}/gatekeeper/constraint-templates/{templateName}/constraints",
-            post(create_gatekeeper_constraint),
+            get(list_gatekeeper_constraints).post(create_gatekeeper_constraint),
+        )
+        .route(
+            "/api/clusters/{clusterId}/gatekeeper/constraint-templates/{templateName}/constraints/{constraintName}",
+            axum::routing::delete(delete_gatekeeper_constraint),
         )
         .route(
             "/api/kube-bench/config/get-options",

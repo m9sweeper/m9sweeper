@@ -92,4 +92,188 @@ test.describe('Live In-Cluster Kubernetes Workflows (k3s 1.34-1.37)', () => {
 		expect(metricsText).toContain('kube_bench_passed_tests');
 		expect(metricsText).toContain('current_pod_compliance_percentage');
 	});
+
+	test('verifies Scanners CRUD, bulk scan-all, Trawler job claim/complete with CVEs, non-compliant admission block + events, Falco settings/silence, and audit report', async ({ page }) => {
+		// 1. Standalone Scanners CRUD
+		const policiesResp = await page.request.get('/api/policies');
+		expect(policiesResp.ok()).toBeTruthy();
+		const policies = (await policiesResp.json()) as Array<{ id: number }>;
+		expect(policies.length).toBeGreaterThan(0);
+		const policyId = policies[0].id;
+
+		const createScanner = await page.request.post('/api/scanners', {
+			data: {
+				policyId,
+				name: 'E2E Trivy Scanner',
+				scannerType: 'TRIVY',
+				enabled: true,
+				required: true,
+				vulnerabilitySettings: { fixableCritical: 0, unFixableCritical: 0 }
+			}
+		});
+		expect(createScanner.ok()).toBeTruthy();
+		const { id: scannerId } = (await createScanner.json()) as { id: number };
+
+		const listScanners = await page.request.get(`/api/scanners/policy/${policyId}`);
+		expect(listScanners.ok()).toBeTruthy();
+		const scanners = (await listScanners.json()) as Array<{ id: number; name: string }>;
+		expect(scanners.some((s) => s.id === scannerId && s.name === 'E2E Trivy Scanner')).toBeTruthy();
+
+		const updateScanner = await page.request.put(`/api/scanners/${scannerId}`, {
+			data: {
+				policyId,
+				name: 'E2E Trivy Scanner Updated',
+				scannerType: 'TRIVY',
+				enabled: true,
+				required: false,
+				vulnerabilitySettings: { fixableCritical: 0 }
+			}
+		});
+		expect(updateScanner.ok()).toBeTruthy();
+
+		const deleteScanner = await page.request.delete(`/api/scanners/${scannerId}`);
+		expect(deleteScanner.ok()).toBeTruthy();
+
+		// 2. Bulk Scan-All + Trawler claim -> heartbeat -> complete with CVE persistence
+		const scanAllResp = await page.request.post('/api/clusters/1/images/scan-all');
+		expect(scanAllResp.ok()).toBeTruthy();
+		const scanAllBody = (await scanAllResp.json()) as { queued: number };
+		expect(scanAllBody.queued).toBeGreaterThan(0);
+
+		const claimResp = await page.request.post('/api/trawler/jobs/claim', {
+			data: { workerId: 'e2e-trawler-worker' }
+		});
+		expect(claimResp.status()).toBe(200);
+		const claimed = (await claimResp.json()) as { job: { id: string } };
+		const jobId = claimed.job.id;
+
+		const hbResp = await page.request.post(`/api/trawler/jobs/${jobId}/heartbeat`, {
+			data: { workerId: 'e2e-trawler-worker' }
+		});
+		expect(hbResp.ok()).toBeTruthy();
+
+		const completeResp = await page.request.post(`/api/trawler/jobs/${jobId}/complete`, {
+			data: {
+				workerId: 'e2e-trawler-worker',
+				imageDigest: 'sha256:e2etestdigest',
+				criticalIssues: 1,
+				majorIssues: 2,
+				mediumIssues: 0,
+				lowIssues: 0,
+				negligibleIssues: 0,
+				summary: 'E2E Trivy scan completed',
+				issues: [
+					{
+						cveId: 'CVE-2026-9999',
+						severity: 'CRITICAL',
+						packageName: 'openssl',
+						installedVersion: '3.0.1',
+						fixedVersion: '3.0.2',
+						isFixable: true,
+						description: 'E2E synthetic critical vulnerability',
+						extraData: {}
+					}
+				]
+			}
+		});
+		expect(completeResp.ok()).toBeTruthy();
+		const completedBody = (await completeResp.json()) as { scanResultId: number; issuesStored: number };
+		expect(completedBody.issuesStored).toBe(1);
+
+		const issuesResp = await page.request.get(`/api/images/scan/issues/${completedBody.scanResultId}`);
+		expect(issuesResp.ok()).toBeTruthy();
+		const issues = (await issuesResp.json()) as Array<{ cve: string; severity: string; packageName: string }>;
+		expect(issues.some((i) => i.cve === 'CVE-2026-9999' && i.severity === 'CRITICAL' && i.packageName === 'openssl')).toBeTruthy();
+
+		const issuesCsvResp = await page.request.get(`/api/images/scan/issues/${completedBody.scanResultId}/download`);
+		expect(issuesCsvResp.ok()).toBeTruthy();
+		expect(await issuesCsvResp.text()).toContain('CVE-2026-9999');
+
+		// 3. Admission Webhook blocks scanned non-compliant image (3 critical CVEs) & records cluster_events
+		await page.request.put('/api/clusters/1/activate-webhook', { data: { value: true } });
+		const nonCompliantReview = {
+			apiVersion: 'admission.k8s.io/v1',
+			kind: 'AdmissionReview',
+			request: {
+				uid: 'live-non-compliant-uid',
+				namespace: 'production',
+				object: {
+					metadata: { name: 'legacy-api-pod' },
+					spec: {
+						containers: [{ name: 'api', image: 'ghcr.io/demo/legacy-api:0.9.1' }]
+					}
+				}
+			}
+		};
+		const blockResp = await page.request.post('/api/clusters/1/validation', { data: nonCompliantReview });
+		expect(blockResp.ok()).toBeTruthy();
+		const blockBody = await blockResp.json();
+		expect(blockBody.response.allowed).toBe(false);
+		expect(blockBody.response.status.code).toBe(403);
+		expect(blockBody.response.status.message).toContain('non-compliant');
+
+		const eventsResp = await page.request.get('/api/clusters/1/events');
+		expect(eventsResp.ok()).toBeTruthy();
+		const events = (await eventsResp.json()) as Array<{ type: string; description: string }>;
+		expect(events.some((e) => e.type === 'admission_deny' && e.description.includes('non-compliant'))).toBeTruthy();
+		await page.request.put('/api/clusters/1/activate-webhook', { data: { value: false } });
+
+		// 4. Falco settings (JSONB severityLevel) + silence rule + alert throttle
+		const saveFalco = await page.request.post('/api/falco/1/settings', {
+			data: {
+				sendNotificationAnomaly: true,
+				anomalyFrequencyDays: 1,
+				whoToNotify: 'custom',
+				emailList: 'secops@m9sweeper.io',
+				severityLevel: ['Emergency', 'Alert', 'Critical', 'Warning']
+			}
+		});
+		expect(saveFalco.ok()).toBeTruthy();
+		const getFalco = await page.request.get('/api/falco/1/findsetting');
+		expect(getFalco.ok()).toBeTruthy();
+		const falcoSettings = (await getFalco.json()) as { sendNotificationAnomaly: boolean; severityLevel: string[] };
+		expect(falcoSettings.sendNotificationAnomaly).toBe(true);
+		expect(falcoSettings.severityLevel).toContain('Critical');
+
+		const silenceRule = await page.request.post('/api/falco/rules', {
+			data: {
+				action: 'silence',
+				falcoRule: 'E2E Silenced Rule',
+				image: '',
+				allClusters: true,
+				allNamespaces: true
+			}
+		});
+		expect(silenceRule.ok()).toBeTruthy();
+		const silencedEvent = await page.request.post('/api/falco/1/create', {
+			data: {
+				rule: 'E2E Silenced Rule',
+				priority: 'Critical',
+				output: 'Silenced alert test',
+				output_fields: { 'k8s.ns.name': 'default', 'k8s.pod.name': 'test-pod', 'container.image.repository': 'nginx' }
+			}
+		});
+		expect(silencedEvent.ok()).toBeTruthy();
+
+		// 5. Printable 5-section Security Audit Report (both HTML & JSON)
+		const reportHtmlResp = await page.request.get('/api/reports/security-audit-report?clusterId=1');
+		expect(reportHtmlResp.ok()).toBeTruthy();
+		const reportHtml = await reportHtmlResp.text();
+		expect(reportHtml).toContain('m9sweeper Security Audit Report');
+		expect(reportHtml).toContain('1. Image Vulnerability Summary');
+		expect(reportHtml).toContain('2. Top Vulnerable Images');
+		expect(reportHtml).toContain('3. Pod Compliance');
+		expect(reportHtml).toContain('4. CIS Kubernetes Benchmark');
+		expect(reportHtml).toContain('5. Runtime Security (Falco)');
+
+		const reportJsonResp = await page.request.get('/api/reports/security-audit-report?clusterId=1&format=json');
+		expect(reportJsonResp.ok()).toBeTruthy();
+		const reportJson = (await reportJsonResp.json()) as {
+			clusterId: number;
+			images: { total: number };
+			pods: { compliant: number };
+		};
+		expect(reportJson.clusterId).toBe(1);
+		expect(reportJson.images.total).toBeGreaterThan(0);
+	});
 });

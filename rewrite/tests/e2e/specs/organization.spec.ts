@@ -55,6 +55,6 @@ test.describe('Organization Admin Full Parity (9 Domains)', () => {
 		await page.locator('.modal-box input').first().fill('E2E Override Exception');
 		await page.locator('.modal-box select').first().selectOption('override');
 		await page.getByRole('button', { name: 'Save' }).click();
-		await expect(page.getByText('E2E Override Exception')).toBeVisible();
+		await expect(page.getByText('E2E Override Exception').first()).toBeVisible();
 	});
 });

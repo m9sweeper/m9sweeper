@@ -499,7 +499,7 @@ async fn create_cluster_event(
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO cluster_events (cluster_id, level, type, description) VALUES ($1, $2, $3, $4) RETURNING id",
+        "INSERT INTO cluster_events (cluster_id, entity_type, level, type, description) VALUES ($1, 'cluster', $2, $3, $4) RETURNING id",
     )
     .bind(cluster_id)
     .bind(&body.level)
@@ -559,12 +559,13 @@ async fn validate_admission_v1(
     };
 
     let mut unscanned = Vec::new();
+    let mut non_compliant = Vec::new();
     for (_cname, _ctype, raw_img) in extract_pod_container_images(pod) {
         let Ok(parsed) = ImageRef::parse(&raw_img) else {
             continue;
         };
         let row = sqlx::query(
-            "SELECT id, last_scanned FROM images
+            "SELECT id, last_scanned, critical_issues FROM images
              WHERE cluster_id = $1 AND LOWER(url) = LOWER($2) AND name = $3 AND tag = $4 AND deleted_at IS NULL",
         )
         .bind(cluster_id)
@@ -610,6 +611,32 @@ async fn validate_admission_v1(
                 .await;
             }
             unscanned.push(parsed.full_reference());
+        } else if let Some(ref r) = row {
+            let crit: i32 = r.try_get("critical_issues").unwrap_or(0);
+            if crit > 0 {
+                // Check if an active global/generic policy exception covers this image
+                let exempted: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM exceptions
+                        WHERE status = 'active' AND deleted_at IS NULL
+                          AND exception_type = 'policy'
+                          AND start_date <= CURRENT_DATE
+                          AND (end_date IS NULL OR end_date >= CURRENT_DATE)
+                          AND issue_identifier = ''
+                          AND ($1 LIKE image_match OR image_match = '' OR image_match = '%')
+                    )",
+                )
+                .bind(parsed.full_reference())
+                .fetch_one(&state.db)
+                .await
+                .unwrap_or(false);
+                if !exempted {
+                    non_compliant.push(format!(
+                        "{} ({crit} critical CVEs)",
+                        parsed.full_reference()
+                    ));
+                }
+            }
         }
     }
 
@@ -618,6 +645,28 @@ async fn validate_admission_v1(
             "Blocked by m9sweeper: pod in namespace '{namespace}' contains unscanned image(s): {}",
             unscanned.join(", ")
         );
+        let _ = sqlx::query(
+            "INSERT INTO cluster_events (cluster_id, entity_type, level, type, description) VALUES ($1, 'pod', 'warn', 'admission_deny', $2)",
+        )
+        .bind(cluster_id)
+        .bind(&msg)
+        .execute(&state.db)
+        .await;
+        return Json(admission_reply(&uid, false, &msg));
+    }
+
+    if !non_compliant.is_empty() {
+        let msg = format!(
+            "Blocked by m9sweeper: pod in namespace '{namespace}' contains non-compliant image(s): {}",
+            non_compliant.join(", ")
+        );
+        let _ = sqlx::query(
+            "INSERT INTO cluster_events (cluster_id, entity_type, level, type, description) VALUES ($1, 'pod', 'error', 'admission_deny', $2)",
+        )
+        .bind(cluster_id)
+        .bind(&msg)
+        .execute(&state.db)
+        .await;
         return Json(admission_reply(&uid, false, &msg));
     }
 
