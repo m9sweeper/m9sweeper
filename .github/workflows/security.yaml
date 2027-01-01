@@ -22,8 +22,6 @@ jobs:
 
       - name: Cargo Deny (licenses, banned crates, advisories)
         uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: check
 
       - name: RustSec Advisory Audit (cargo-audit)
         uses: rustsec/audit-check@v2

@@ -7,9 +7,9 @@ name: m9sweeper v2 CI
 
 on:
   pull_request:
-    branches: ['main', 'rewrite']
+    branches: ['main']
   push:
-    branches: ['main', 'rewrite']
+    branches: ['main']
   schedule:
     # Weekly Sunday 04:00 UTC: runs full 8-version Kubernetes matrix (1.31-1.38)
     - cron: '0 4 * * 0'
@@ -86,8 +86,6 @@ jobs:
 
       - name: Enforce banned crates, licenses, and advisories (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: check
 
       - name: Install Helm, kubeconform, and Trivy
         run: |
