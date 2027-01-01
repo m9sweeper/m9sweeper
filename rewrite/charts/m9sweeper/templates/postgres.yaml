@@ -29,7 +29,17 @@ spec:
           type: RuntimeDefault
       containers:
         - name: postgres
-          image: postgres:19-alpine
+          image: {{ .Values.global.postgres.image | default "postgres:19-alpine" | quote }}
+          imagePullPolicy: {{ .Values.global.postgres.pullPolicy | default "IfNotPresent" }}
+          args:
+            - "-c"
+            - "shared_buffers={{ .Values.global.postgres.config.sharedBuffers | default "64MB" }}"
+            - "-c"
+            - "work_mem={{ .Values.global.postgres.config.workMem | default "4MB" }}"
+            - "-c"
+            - "maintenance_work_mem={{ .Values.global.postgres.config.maintenanceWorkMem | default "32MB" }}"
+            - "-c"
+            - "max_connections={{ .Values.global.postgres.config.maxConnections | default 50 }}"
           ports:
             - name: postgres
               containerPort: 5432
@@ -48,17 +58,21 @@ spec:
             capabilities:
               drop: ["ALL"]
           resources:
-            requests:
-              cpu: 50m
-              memory: 128Mi
-            limits:
-              cpu: 500m
-              memory: 512Mi
+            {{- toYaml .Values.global.postgres.resources | nindent 12 }}
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ .Values.global.postgres.username | quote }}, "-d", {{ .Values.global.postgres.database | quote }}]
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", {{ .Values.global.postgres.username | quote }}, "-d", {{ .Values.global.postgres.database | quote }}]
             initialDelaySeconds: 3
             periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
           volumeMounts:
             - name: pgdata
               mountPath: /var/lib/postgresql/data
@@ -68,11 +82,14 @@ spec:
               mountPath: /tmp
       volumes:
         - name: pgdata
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ .Values.global.postgres.storage.dataSizeLimit | default "2Gi" }}
         - name: pgrun
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 32Mi
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 128Mi
 ---
 apiVersion: v1
 kind: Service

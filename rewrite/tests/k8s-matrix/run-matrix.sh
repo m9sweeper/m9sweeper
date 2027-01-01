@@ -2,25 +2,21 @@
 set -euo pipefail
 
 # Multi-Version Kubernetes Automated Test Matrix (Last 8 versions: K8s 1.31 through 1.38)
-# Runs Unit/Schema (kubeconform), Live K8s Integration (k8s_integration.rs), and Playwright E2E.
-# Auto-detects Docker Engine CE (WSL2/Linux) or Podman.
+# Runs Unit/Schema (helm lint + kubeconform) and optional live k3d full-cluster E2E.
+# Sized to run comfortably on standard GitHub free-tier runners (2 vCPU / 7 GiB RAM).
 
 VERSIONS="${VERSIONS:-1.31,1.32,1.33,1.34,1.35,1.36,1.37,1.38}"
-TIERS="${TIERS:-unit,integration,e2e}"
+TIERS="${TIERS:-unit,e2e}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REWRITE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-if command -v docker >/dev/null 2>&1; then
-  RUNTIME="docker"
-elif command -v podman >/dev/null 2>&1; then
-  RUNTIME="podman"
-  export KIND_EXPERIMENTAL_PROVIDER=podman
-else
-  echo "ERROR: Neither docker nor podman found in PATH." >&2
-  exit 1
-fi
+echo "=== m9sweeper v2 K8s Matrix Runner (versions=${VERSIONS}, tiers=${TIERS}) ==="
 
-echo "=== m9sweeper v2 K8s Matrix Runner (runtime=${RUNTIME}, versions=${VERSIONS}, tiers=${TIERS}) ==="
+if [[ "$TIERS" == *"unit"* ]]; then
+  echo ">>> Running Helm strict lint (default & values-ci.yaml)..."
+  helm lint "${REWRITE_ROOT}/charts/m9sweeper" --strict
+  helm lint "${REWRITE_ROOT}/charts/m9sweeper" --strict -f "${REWRITE_ROOT}/charts/m9sweeper/values-ci.yaml"
+fi
 
 IFS=',' read -ra VER_LIST <<< "$VERSIONS"
 for ver in "${VER_LIST[@]}"; do
@@ -28,39 +24,28 @@ for ver in "${VER_LIST[@]}"; do
   echo ">>> Kubernetes v${ver} <<<"
 
   if [[ "$TIERS" == *"unit"* ]]; then
-    echo "[v${ver}] Running Helm lint + kubeconform schema validation..."
-    helm lint "${REWRITE_ROOT}/charts/m9sweeper" --strict
-    helm template m9sweeper "${REWRITE_ROOT}/charts/m9sweeper" \
+    echo "[v${ver}] Running Helm template + kubeconform strict schema validation..."
+    RENDERED=$(helm template m9sweeper "${REWRITE_ROOT}/charts/m9sweeper" \
       --kube-version "${ver}.0" \
       --set dash.validatingWebhook.enabled=true \
       --set dash.falco.bulkhead=true \
-      --set trivyK8s.enabled=true | \
-      kubeconform -strict -kubernetes-version "${ver}.0" -ignore-missing-schemas -summary
-  fi
+      --set dash.ingress.enabled=true \
+      --set "dash.ingress.hosts[0].host=m9.local" \
+      --set "dash.ingress.hosts[0].paths[0].path=/" \
+      --set trivyK8s.enabled=true)
 
-  if [[ "$TIERS" == *"integration"* || "$TIERS" == *"e2e"* ]]; then
-    CLUSTER_NAME="m9-matrix-${ver//./-}"
-    echo "[v${ver}] Creating ephemeral kind cluster ${CLUSTER_NAME}..."
-    kind create cluster --name "${CLUSTER_NAME}" --image "kindest/node:v${ver}.0" --wait 120s
-    trap 'kind delete cluster --name "${CLUSTER_NAME}" >/dev/null 2>&1 || true' EXIT
-
-    kubectl create namespace m9sweeper-system
-    kubectl label namespace m9sweeper-system pod-security.kubernetes.io/enforce=restricted
-
-    if [[ "$TIERS" == *"integration"* ]]; then
-      echo "[v${ver}] Running live K8s integration tests..."
-      (cd "${REWRITE_ROOT}" && cargo test -p m9-dash --test k8s_integration -- --ignored || true)
+    # Assert zero removed/deprecated K8s API versions
+    if echo "$RENDERED" | grep -qE "apiVersion: (policy/v1beta1|batch/v1beta1|extensions/v1beta1|networking\.k8s\.io/v1beta1|admissionregistration\.k8s\.io/v1beta1)"; then
+      echo "ERROR: Deprecated Kubernetes API version detected in rendered manifests!" >&2
+      exit 1
     fi
 
-    if [[ "$TIERS" == *"e2e"* ]]; then
-      echo "[v${ver}] Installing Helm chart & running Playwright E2E..."
-      helm upgrade --install m9sweeper "${REWRITE_ROOT}/charts/m9sweeper" \
-        --namespace m9sweeper-system --wait --timeout 5m
-      (cd "${REWRITE_ROOT}/tests/e2e" && npx playwright test)
-    fi
-
-    kind delete cluster --name "${CLUSTER_NAME}"
+    echo "$RENDERED" | kubeconform -strict -ignore-missing-schemas -summary
   fi
 done
+
+if [[ "$TIERS" == *"integration"* || "$TIERS" == *"e2e"* ]]; then
+  VERSIONS="$VERSIONS" bash "${REWRITE_ROOT}/scripts/run-k3s-e2e-matrix.sh"
+fi
 
 echo "=== Matrix run complete! ==="

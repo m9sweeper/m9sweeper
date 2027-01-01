@@ -21,10 +21,11 @@ fn write_gauge_header(buf: &mut String, name: &str, help: &str) {
 
 /// Renders lightweight process & PostgreSQL `scan_jobs` queue depth gauges (`/api/v1/metrics`).
 pub async fn render_process_metrics(pool: &PgPool) -> AppResult<String> {
-    let queued: i64 = crate::db::query_scalar("SELECT COUNT(*) FROM scan_jobs WHERE status = 'queued'")
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0);
+    let queued: i64 =
+        crate::db::query_scalar("SELECT COUNT(*) FROM scan_jobs WHERE status = 'queued'")
+            .fetch_one(pool)
+            .await
+            .unwrap_or(0);
     let running: i64 =
         crate::db::query_scalar("SELECT COUNT(*) FROM scan_jobs WHERE status = 'running'")
             .fetch_one(pool)

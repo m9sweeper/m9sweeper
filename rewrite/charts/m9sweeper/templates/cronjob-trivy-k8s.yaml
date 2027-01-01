@@ -4,12 +4,24 @@ kind: CronJob
 metadata:
   name: {{ .Release.Name }}-trivy-k8s
   namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: m9sweeper-trivy-k8s
+    app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   schedule: {{ .Values.trivyK8s.schedule | quote }}
   concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.trivyK8s.successfulJobsHistoryLimit | default 3 }}
+  failedJobsHistoryLimit: {{ .Values.trivyK8s.failedJobsHistoryLimit | default 3 }}
   jobTemplate:
     spec:
+      activeDeadlineSeconds: {{ .Values.trivyK8s.activeDeadlineSeconds | default 1800 }}
+      ttlSecondsAfterFinished: {{ .Values.trivyK8s.ttlSecondsAfterFinished | default 3600 }}
+      backoffLimit: {{ .Values.trivyK8s.backoffLimit | default 2 }}
       template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: m9sweeper-trivy-k8s
+            app.kubernetes.io/instance: {{ .Release.Name }}
         spec:
           restartPolicy: OnFailure
           serviceAccountName: {{ .Release.Name }}-dash
@@ -17,11 +29,13 @@ spec:
             runAsNonRoot: true
             runAsUser: 10050
             runAsGroup: 10050
+            fsGroup: 10050
             seccompProfile:
               type: RuntimeDefault
           containers:
             - name: trivy-k8s
               image: "{{ .Values.trawler.image.registry }}/{{ .Values.trawler.image.repository }}:{{ .Values.trawler.image.tag }}"
+              imagePullPolicy: {{ .Values.trawler.image.pullPolicy }}
               args: ["k8s-scan"]
               env:
                 - name: M9_DASH_URL
@@ -30,12 +44,27 @@ spec:
                   value: "/tmp/trivy-cache"
                 - name: CLUSTER_ID
                   value: {{ .Values.trivyK8s.clusterId | quote }}
+                - name: M9_TRIVY_SKIP_JAVA_DB
+                  value: {{ .Values.trivyK8s.skipJavaDb | default false | quote }}
+                - name: TOKIO_WORKER_THREADS
+                  value: "1"
+                {{- if .Values.trivyK8s.goMemLimit }}
+                - name: GOMEMLIMIT
+                  value: {{ .Values.trivyK8s.goMemLimit | quote }}
+                {{- end }}
+                - name: GOMAXPROCS
+                  value: {{ .Values.trivyK8s.goMaxProcs | default 1 | quote }}
+                {{- $trivySrv := .Values.trivyK8s.trivyServerUrl | default .Values.trawler.trivyServerUrl }}
+                {{- if $trivySrv }}
+                - name: M9_TRIVY_SERVER_URL
+                  value: {{ $trivySrv | quote }}
+                {{- end }}
                 {{- if .Values.global.apiKey }}
                 - name: M9_API_KEY
                   value: {{ .Values.global.apiKey | quote }}
                 {{- end }}
               resources:
-                {{- toYaml .Values.trawler.resources | nindent 16 }}
+                {{- toYaml (.Values.trivyK8s.resources | default .Values.trawler.resources) | nindent 16 }}
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -46,5 +75,6 @@ spec:
                   mountPath: /tmp/trivy-cache
           volumes:
             - name: trivy-cache
-              emptyDir: {}
+              emptyDir:
+                sizeLimit: {{ .Values.trivyK8s.cacheSizeLimit | default "4Gi" }}
 {{- end }}

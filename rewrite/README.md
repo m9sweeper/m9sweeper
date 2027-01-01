@@ -75,6 +75,7 @@ kubectl -n m9sweeper-system port-forward svc/m9sweeper-dash 3000:3000
    TIERS=unit bash tests/k8s-matrix/run-matrix.sh
    bash scripts/run-k3s-e2e-matrix.sh
    ```
+   GitHub Actions CI ([`.github/workflows/rewrite-ci.yaml`](../.github/workflows/rewrite-ci.yaml)) runs the entire pipeline on standard free-tier `ubuntu-latest` runners (≤ 2.2 GiB peak RAM per job) using stripped `k3d`, [`charts/m9sweeper/values-ci.yaml`](charts/m9sweeper/values-ci.yaml), pre-built `FROM scratch` image artifacts, and single-worker Chromium (`--workers=1`).
 
 ---
 

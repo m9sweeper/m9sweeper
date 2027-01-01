@@ -43,16 +43,92 @@ pub fn should_skip_db_update(cache_dir: &str, ttl_hours: u64) -> bool {
     elapsed < Duration::from_secs(ttl_hours * 3600)
 }
 
-/// Creates a `trivy` [`Command`] rooted in the writable cache directory so PSS `restricted` pods succeed.
+/// Creates a `trivy` [`Command`] rooted in the writable cache directory so PSS `restricted` pods succeed,
+/// and applies container-aware Go runtime caps (`GOMEMLIMIT`, `GOMAXPROCS`) so Trivy avoids OOMKills
+/// and CFS CPU throttling inside Kubernetes pods.
 fn new_trivy_cmd(cache_dir: &str, extra_env: &HashMap<String, String>) -> Command {
     let mut cmd = Command::new("trivy");
     cmd.current_dir(cache_dir)
         .env("TMPDIR", cache_dir)
         .env("HOME", cache_dir);
+    if let Some(limit) = std::env::var("GOMEMLIMIT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        cmd.env("GOMEMLIMIT", limit.trim());
+    }
+    let max_procs = std::env::var("GOMAXPROCS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "1".to_string());
+    cmd.env("GOMAXPROCS", max_procs.trim());
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
     cmd
+}
+
+/// Parses a boolean environment variable (`1`, `true`, `yes` case-insensitively).
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Computes recursive directory size in bytes (bounded cleanly without following symlinks).
+pub fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        } else {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Prunes Trivy's layer/artifact cache (`<cache_dir>/fanal`) when it exceeds `max_bytes`,
+/// preserving `<cache_dir>/db` so vulnerability DB TTL caching stays intact and `emptyDir`
+/// never fills up and triggers kubelet pod eviction.
+pub fn prune_fanal_cache_if_exceeds(cache_dir: &str, max_bytes: u64) -> bool {
+    let fanal_dir = PathBuf::from(cache_dir).join("fanal");
+    if !fanal_dir.exists() {
+        return false;
+    }
+    let size = dir_size_bytes(&fanal_dir);
+    if size <= max_bytes {
+        return false;
+    }
+    tracing::info!(
+        size_mb = size / (1024 * 1024),
+        limit_mb = max_bytes / (1024 * 1024),
+        "pruning oversized trivy fanal scan cache"
+    );
+    let _ = std::fs::remove_dir_all(&fanal_dir);
+    true
+}
+
+/// Checks `M9_TRIVY_MAX_SCAN_CACHE_MB` (default `512` MiB) and prunes the Trivy layer cache if exceeded.
+pub async fn prune_scan_cache_if_needed() {
+    let cache_dir = resolve_cache_dir();
+    let max_mb: u64 = std::env::var("M9_TRIVY_MAX_SCAN_CACHE_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
+    let max_bytes = max_mb.saturating_mul(1024 * 1024);
+    let _ =
+        tokio::task::spawn_blocking(move || prune_fanal_cache_if_exceeds(&cache_dir, max_bytes))
+            .await;
 }
 
 /// Runs `trivy image --scanners vuln --format json` and parses the vulnerability report.
@@ -86,8 +162,13 @@ pub async fn run_trivy_image_scan(
         && !server_url.trim().is_empty()
     {
         cmd.args(["--server", server_url.trim()]);
-    } else if should_skip_db_update(&cache_dir, ttl_hours) {
-        cmd.arg("--skip-db-update");
+    } else {
+        if should_skip_db_update(&cache_dir, ttl_hours) {
+            cmd.arg("--skip-db-update");
+        }
+        if env_flag_enabled("M9_TRIVY_SKIP_JAVA_DB") {
+            cmd.arg("--skip-java-db-update");
+        }
     }
 
     cmd.arg(image_ref);
@@ -124,6 +205,7 @@ pub async fn run_trivy_sbom_scan(
         "--cache-dir",
         &cache_dir,
         "--skip-db-update",
+        "--skip-java-db-update",
         image_ref,
     ]);
 
@@ -159,6 +241,14 @@ pub async fn run_trivy_k8s_scan() -> Result<String, String> {
         &cache_dir,
         "--quiet",
     ]);
+    if let Ok(server_url) =
+        std::env::var("TRIVY_SERVER_URL").or_else(|_| std::env::var("M9_TRIVY_SERVER_URL"))
+        && !server_url.trim().is_empty()
+    {
+        cmd.args(["--server", server_url.trim()]);
+    } else if env_flag_enabled("M9_TRIVY_SKIP_JAVA_DB") {
+        cmd.arg("--skip-java-db-update");
+    }
 
     let output = cmd
         .output()
@@ -203,5 +293,29 @@ mod tests {
     #[test]
     fn missing_trivy_cache_does_not_skip_db_update() {
         assert!(!should_skip_db_update("/nonexistent/trivy/cache/path", 6));
+    }
+
+    #[test]
+    fn fanal_cache_prunes_only_when_exceeding_threshold_and_preserves_db() {
+        let base = std::env::temp_dir().join(format!("m9-trivy-prune-{}", uuid::Uuid::new_v4()));
+        let fanal = base.join("fanal");
+        let db = base.join("db");
+        assert!(std::fs::create_dir_all(&fanal).is_ok());
+        assert!(std::fs::create_dir_all(&db).is_ok());
+        assert!(std::fs::write(fanal.join("blob.bin"), vec![0u8; 2048]).is_ok());
+        assert!(std::fs::write(db.join("metadata.json"), b"{}").is_ok());
+
+        let base_str = base.to_string_lossy().to_string();
+        assert!(!prune_fanal_cache_if_exceeds(&base_str, 4096));
+        assert!(fanal.exists());
+
+        assert!(prune_fanal_cache_if_exceeds(&base_str, 1024));
+        assert!(!fanal.exists(), "oversized fanal cache should be pruned");
+        assert!(
+            db.join("metadata.json").exists(),
+            "trivy db must remain intact"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

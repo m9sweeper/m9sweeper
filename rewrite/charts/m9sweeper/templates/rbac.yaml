@@ -39,5 +39,5 @@ roleRef:
   name: {{ .Release.Name }}-dash-reader
 subjects:
   - kind: ServiceAccount
-    name: m9sweeper-dash
+    name: {{ .Release.Name }}-dash
     namespace: {{ .Release.Namespace }}

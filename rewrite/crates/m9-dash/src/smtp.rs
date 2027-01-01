@@ -17,9 +17,7 @@ use tokio::{
     net::TcpStream,
     time::timeout,
 };
-use tokio_rustls::{
-    TlsConnector, client::TlsStream, rustls::pki_types::ServerName,
-};
+use tokio_rustls::{TlsConnector, client::TlsStream, rustls::pki_types::ServerName};
 use uuid::Uuid;
 
 use crate::tls;
@@ -135,7 +133,9 @@ pub fn validate_email_addr(raw: &str) -> Result<&str, String> {
     let addr = raw.trim();
     if addr.is_empty()
         || addr.len() > 254
-        || addr.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'<' | b'>' | b',' | b';'))
+        || addr
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'<' | b'>' | b',' | b';'))
     {
         return Err(format!("invalid email address: {raw:?}"));
     }
@@ -213,14 +213,19 @@ pub fn build_html_mime_message(
 fn ehlo_advertises(capabilities: &[String], keyword: &str) -> bool {
     capabilities.iter().any(|line| {
         let up = line.trim().to_ascii_uppercase();
-        up == keyword || up.starts_with(&format!("{keyword} ")) || up.starts_with(&format!("{keyword}="))
+        up == keyword
+            || up.starts_with(&format!("{keyword} "))
+            || up.starts_with(&format!("{keyword}="))
     })
 }
 
 fn ehlo_auth_mechanisms(capabilities: &[String]) -> String {
     for line in capabilities {
         let up = line.trim().to_ascii_uppercase();
-        if let Some(rest) = up.strip_prefix("AUTH ").or_else(|| up.strip_prefix("AUTH=")) {
+        if let Some(rest) = up
+            .strip_prefix("AUTH ")
+            .or_else(|| up.strip_prefix("AUTH="))
+        {
             return rest.to_string();
         }
     }
@@ -250,7 +255,10 @@ pub async fn send_html_email(msg: &SmtpMessage<'_>) -> Result<(), String> {
     // 1. Server greeting (220)
     let (code, lines) = transport.read_reply().await?;
     if code != 220 {
-        return Err(format!("SMTP greeting rejected ({code}): {}", lines.join(" ")));
+        return Err(format!(
+            "SMTP greeting rejected ({code}): {}",
+            lines.join(" ")
+        ));
     }
 
     // 2. EHLO
@@ -337,7 +345,10 @@ pub async fn send_html_email(msg: &SmtpMessage<'_>) -> Result<(), String> {
     transport.flush().await?;
     let (c, l) = transport.read_reply().await?;
     if c != 250 {
-        return Err(format!("SMTP message delivery failed ({c}): {}", l.join(" ")));
+        return Err(format!(
+            "SMTP message delivery failed ({c}): {}",
+            l.join(" ")
+        ));
     }
 
     let _ = transport.command("QUIT").await;
@@ -448,11 +459,7 @@ mod tests {
                         }
                         received_data.push_str(&line);
                     }
-                    reader
-                        .get_mut()
-                        .write_all(b"250 Queued\r\n")
-                        .await
-                        .unwrap();
+                    reader.get_mut().write_all(b"250 Queued\r\n").await.unwrap();
                 } else if cmd == "QUIT" {
                     reader.get_mut().write_all(b"221 Bye\r\n").await.unwrap();
                     break;

@@ -1,7 +1,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: m9sweeper-trawler
+  name: {{ .Release.Name }}-trawler
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: m9sweeper-trawler
@@ -11,12 +11,14 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: m9sweeper-trawler
+      app.kubernetes.io/instance: {{ .Release.Name }}
   template:
     metadata:
       labels:
         app.kubernetes.io/name: m9sweeper-trawler
+        app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
-      serviceAccountName: m9sweeper-trawler
+      serviceAccountName: {{ .Release.Name }}-trawler
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -40,7 +42,7 @@ spec:
             - name: M9_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: m9sweeper-secrets
+                  name: {{ .Release.Name }}-secrets
                   key: api-key
                   optional: true
             {{- end }}
@@ -48,12 +50,31 @@ spec:
               value: "/tmp/trivy-cache"
             - name: M9_TRIVY_DB_TTL_HOURS
               value: {{ .Values.trawler.trivyDbTtlHours | quote }}
+            - name: M9_TRIVY_MAX_SCAN_CACHE_MB
+              value: {{ .Values.trawler.maxScanCacheMb | default 512 | quote }}
+            - name: M9_TRIVY_SKIP_JAVA_DB
+              value: {{ .Values.trawler.skipJavaDb | default false | quote }}
             - name: M9_PARALLEL_SCANNERS
               value: {{ .Values.trawler.parallelScanners | quote }}
+            - name: TOKIO_WORKER_THREADS
+              value: {{ .Values.trawler.tokioWorkerThreads | default 2 | quote }}
+            {{- if .Values.trawler.goMemLimit }}
+            - name: GOMEMLIMIT
+              value: {{ .Values.trawler.goMemLimit | quote }}
+            {{- end }}
+            - name: GOMAXPROCS
+              value: {{ .Values.trawler.goMaxProcs | default 1 | quote }}
             {{- if .Values.trawler.trivyServerUrl }}
             - name: M9_TRIVY_SERVER_URL
               value: {{ .Values.trawler.trivyServerUrl | quote }}
             {{- end }}
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/m9-trawler", "healthcheck"]
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
           resources:
             {{- toYaml .Values.trawler.resources | nindent 12 }}
           securityContext:
@@ -66,4 +87,5 @@ spec:
               mountPath: /tmp/trivy-cache
       volumes:
         - name: trivy-cache
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ .Values.trawler.cacheSizeLimit | default "4Gi" }}

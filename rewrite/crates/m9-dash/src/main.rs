@@ -56,8 +56,29 @@ fn parse_rust_log_level(default: LevelFilter) -> LevelFilter {
     best.unwrap_or(default)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Resolves the Tokio worker thread count from `TOKIO_WORKER_THREADS` (clamped `1..=64`),
+/// falling back to cgroup-aware `available_parallelism()` capped at `8`.
+fn resolve_tokio_worker_threads(env_override: Option<&str>) -> usize {
+    if let Some(parsed) = env_override.and_then(|raw| raw.trim().parse::<usize>().ok()) {
+        return parsed.clamp(1, 64);
+    }
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(1, 8)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let worker_threads =
+        resolve_tokio_worker_threads(std::env::var("TOKIO_WORKER_THREADS").ok().as_deref());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     fmt()
         .with_max_level(parse_rust_log_level(LevelFilter::INFO))
         .json()
@@ -506,5 +527,15 @@ mod tests {
             run_healthcheck(closed_port).await.is_err(),
             "healthcheck should fail when port is closed"
         );
+    }
+
+    #[test]
+    fn tokio_worker_threads_respects_override_and_clamps_bounds() {
+        assert_eq!(resolve_tokio_worker_threads(Some("2")), 2);
+        assert_eq!(resolve_tokio_worker_threads(Some("0")), 1);
+        assert_eq!(resolve_tokio_worker_threads(Some("256")), 64);
+        assert_eq!(resolve_tokio_worker_threads(Some(" 4 ")), 4);
+        let fallback = resolve_tokio_worker_threads(None);
+        assert!((1..=8).contains(&fallback));
     }
 }

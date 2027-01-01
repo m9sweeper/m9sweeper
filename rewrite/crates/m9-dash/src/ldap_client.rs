@@ -1065,7 +1065,12 @@ mod tests {
         );
 
         // Wrong password must fail bind
-        assert!(client.simple_bind(&users[0].dn, "wrong-password").await.is_err());
+        assert!(
+            client
+                .simple_bind(&users[0].dn, "wrong-password")
+                .await
+                .is_err()
+        );
 
         // Correct user password must succeed
         client

@@ -245,10 +245,17 @@ Matched LDAP group authorities strictly override defaultUserAuthority even when 
 
 Key Environment Variables:
 • SERVER_HOST, SERVER_PORT (3000), SERVER_BASE_URL
+• TOKIO_WORKER_THREADS (default 2 in Helm; auto-clamped to cgroup CPU quota when unset), DATABASE_POOL_MAX (default 15, 10 on Falco bulkhead)
 • TLS_PORT (8443), TLS_CERT_PATH, TLS_KEY_PATH (enables native Rustls HTTPS webhook listener)
 • M9_SERVER_MODE (full | falco-only), M9_CRON_ENABLED, ADMISSION_CONTROLLER_DEFAULT_ACTION (deny | allow)
 • DATABASE_URL or DATABASE_CONNECTION_{HOST,PORT,DATABASE,USERNAME,PASSWORD}
 • M9_ENCRYPTION_KEY, M9SWEEPER_API_KEY, SMTP_{HOST,PORT,USERNAME,PASSWORD,FROM}, SENDGRID_API_KEY
+
+Default Helm Pod Resources (empirically right-sized for PSS-restricted clusters):
+• m9-dash: requests 50m / 32Mi → limits 500m / 256Mi (measured idle ~2–10Mi; burst headroom for Argon2id logins & large CycloneDX SBOMs)
+• m9-dash-falco (bulkhead): requests 25m / 16Mi → limits 500m / 128Mi (measured idle ~1–6Mi)
+• m9-trawler & trivy-k8s CronJob: requests 100m / 256Mi → limits 1000m / 1536Mi with GOMEMLIMIT=1200MiB, GOMAXPROCS=1, and 4Gi emptyDir.sizeLimit (Trivy's uncompressed BoltDB is ~1.9Gi on disk; point trawler.trivyServerUrl at a shared Trivy server to drop per-replica RAM to ~512Mi)
+• Bundled PostgreSQL 19: requests 100m / 128Mi → limits 1000m / 512Mi, tuned with shared_buffers=64MB, work_mem=4MB, maintenance_work_mem=32MB, max_connections=50.
 
 Database Migrations:
 • 0001_initial_schema.sql (46 tables) + 0002_query_indexes.sql (15 hot-path indexes) + 0003_sbom_and_posture.sql (image_sboms, image_sbom_components, cluster_posture_findings + 4 indexes), validated via live PostgreSQL 19 EXPLAIN tests so all 28 core queries hit indexes.`
@@ -257,7 +264,7 @@ Database Migrations:
 		id: 'trawler-params',
 		category: 'Reference',
 		title: 'm9-trawler Parameters & Cloud Registry Auth',
-		summary: 'Zero-shell Trivy execution with pure-Rust AWS ECR SigV4, GCR, AZCR, and Basic auth.',
+		summary: 'Zero-shell Trivy execution with GOMEMLIMIT/GOMAXPROCS controls, automatic layer-cache pruning, and pure-Rust AWS ECR SigV4, GCR, AZCR, and Basic auth.',
 		body: `Modes:
 • m9-trawler listen — Cluster worker claiming PostgreSQL SKIP LOCKED scan jobs over HTTP/HTTPS
 • m9-trawler scan — Standalone CI/CD pipeline scanner
@@ -268,7 +275,10 @@ Environment Variables (both Helm M9_* and legacy M9SWEEPER_* names supported):
 • M9_API_KEY / M9SWEEPER_API_KEY
 • M9_TRIVY_CACHE_DIR / TRIVY_CACHE_DIR (default /tmp/trivy-cache)
 • M9_TRIVY_DB_TTL_HOURS / TRIVY_DB_TTL_HOURS (default 6)
-• M9_PARALLEL_SCANNERS / TRAWLER_PARALLEL_SCANNERS (default 2)
+• M9_TRIVY_MAX_SCAN_CACHE_MB (default 512; automatically prunes fanal layer cache while preserving the DB)
+• M9_TRIVY_SKIP_JAVA_DB (default false; true in values-ci.yaml; always skipped for CycloneDX SBOM enumeration)
+• M9_PARALLEL_SCANNERS / TRAWLER_PARALLEL_SCANNERS (default 1; scale replicas or raise limits.memory/GOMEMLIMIT before increasing)
+• TOKIO_WORKER_THREADS (default 2), GOMEMLIMIT (Helm default 1200MiB), GOMAXPROCS (Helm default 1)
 • M9_TRIVY_SERVER_URL / TRIVY_SERVER_URL (optional remote Trivy server)`
 	},
 	{
@@ -309,14 +319,15 @@ Human-in-the-Loop (HITL) Safety Model:
    TIERS=unit VERSIONS=1.31,1.32,1.33,1.34,1.35,1.36,1.37,1.38 bash rewrite/tests/k8s-matrix/run-matrix.sh
    Runs helm lint --strict and kubeconform -strict across all 8 latest Kubernetes releases (1.31.0 through 1.38.0).
 
-3. Live Multi-Version Kubernetes Cluster Matrix (k3d / rancher/k3s 1.31–1.38):
+3. Live Multi-Version Kubernetes Cluster Matrix (k3d / rancher/k3s 1.31–1.38) & GitHub Free-Tier CI:
    VERSIONS=1.31,1.32,1.33,1.34,1.35,1.36,1.37,1.38 bash rewrite/scripts/run-k3s-e2e-matrix.sh
+   The GitHub Actions workflow (.github/workflows/rewrite-ci.yaml) runs 100% on standard free-tier ubuntu-latest runners (2 vCPU / 7 GiB RAM / 14 GiB disk) by isolating unit/lint, PostgreSQL/UI E2E, musl FROM scratch image packaging (~90 MB artifact), and per-K8s-version k3d E2E jobs (stripped k3s without traefik/servicelb/metrics-server/local-storage, charts/m9sweeper/values-ci.yaml, single-replica Gatekeeper with 256Mi limits, and single-worker Chromium with --disable-dev-shm-usage — peaking at ~1.5–2.2 GiB RAM per job).
    For each Kubernetes version, creates a fresh PSS-restricted cluster, deploys the Helm chart, and verifies:
    • Live in-cluster cluster:sync with live RBAC (cluster-admin / wildcard *) & PSA restricted posture audit findings
    • Real kube-apiserver ValidatingWebhookConfiguration over native Rustls HTTPS blocking kubectl run
    • Real in-cluster m9-trawler Trivy CVE + CycloneDX SBOM scan of alpine:3.21 and live /api/sbom/search verification
    • Real Falco Bulkhead isolation (404 on /api/clusters) & ?key= event ingestion
    • Real OPA Gatekeeper Helm install, CRD discovery, Rego v1 ConstraintTemplate deploy, and Constraint CRUD
-   • Full Playwright Chromium E2E suite against the live in-cluster service`
+   • Full Playwright Chromium E2E suite (--workers=1) against the live in-cluster service`
 	}
 ];

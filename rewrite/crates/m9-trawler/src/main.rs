@@ -36,21 +36,20 @@ struct ClaimedJob {
 }
 
 /// Continuously claims queued image scan jobs from `m9-dash`, maintains a 30s lease heartbeat,
-/// runs Trivy CVE + CycloneDX SBOM scans, and reports results back to `m9-dash`.
-async fn run_listen_mode(
-    http: &reqwest::Client,
-    dash_url: &str,
-    api_key: &str,
-    parallel_scans: usize,
-) -> Result<(), String> {
-    let worker_id = format!("trawler-{}", Uuid::new_v4());
+/// runs Trivy CVE + CycloneDX SBOM scans, prunes oversized layer caches, and reports results.
+async fn run_worker_loop(
+    http: reqwest::Client,
+    dash_url: String,
+    api_key: String,
+    worker_id: String,
+) {
     let base = dash_url.trim_end_matches('/');
-    tracing::info!(%worker_id, parallel_scans, dash_url = base, "m9-trawler listen mode started");
+    tracing::info!(%worker_id, dash_url = base, "m9-trawler worker slot started");
 
     loop {
         let resp = http
             .post(format!("{base}/api/trawler/jobs/claim"))
-            .header("x-api-key", api_key)
+            .header("x-api-key", &api_key)
             .json(&json!({ "workerId": worker_id }))
             .send()
             .await;
@@ -66,7 +65,7 @@ async fn run_listen_mode(
         }
 
         if !r.status().is_success() {
-            tracing::warn!(status = %r.status(), "failed to claim scan job");
+            tracing::warn!(%worker_id, status = %r.status(), "failed to claim scan job");
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         }
@@ -87,7 +86,7 @@ async fn run_listen_mode(
         // Maintain 5-minute lease with 30s heartbeats while Trivy scans large images
         let hb_http = http.clone();
         let hb_url = format!("{base}/api/trawler/jobs/{}/heartbeat", job.id);
-        let hb_key = api_key.to_string();
+        let hb_key = api_key.clone();
         let hb_worker = worker_id.clone();
         let hb_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
@@ -109,6 +108,7 @@ async fn run_listen_mode(
             None
         };
         hb_handle.abort();
+        crate::trivy_exec::prune_scan_cache_if_needed().await;
 
         match scan_res {
             Ok(parsed) => {
@@ -130,7 +130,7 @@ async fn run_listen_mode(
                     .collect();
                 let _ = http
                     .post(format!("{base}/api/trawler/jobs/{}/complete", job.id))
-                    .header("x-api-key", api_key)
+                    .header("x-api-key", &api_key)
                     .json(&json!({
                         "workerId": worker_id,
                         "imageDigest": parsed.image_digest,
@@ -147,16 +147,54 @@ async fn run_listen_mode(
                     .await;
             }
             Err(err) => {
-                tracing::error!(job_id = %job.id, %image_ref, error = %err, "trivy scan failed");
+                tracing::error!(%worker_id, job_id = %job.id, %image_ref, error = %err, "trivy scan failed");
                 let _ = http
                     .post(format!("{base}/api/trawler/jobs/{}/fail", job.id))
-                    .header("x-api-key", api_key)
+                    .header("x-api-key", &api_key)
                     .json(&json!({ "workerId": worker_id, "error": err }))
                     .send()
                     .await;
             }
         }
     }
+}
+
+/// Starts `parallel_scans` (`1..=16`) worker tasks sharing the HTTP client.
+async fn run_listen_mode(
+    http: &reqwest::Client,
+    dash_url: &str,
+    api_key: &str,
+    parallel_scans: usize,
+) -> Result<(), String> {
+    let slots = parallel_scans.clamp(1, 16);
+    let base_id = format!("trawler-{}", Uuid::new_v4());
+    tracing::info!(worker_group = %base_id, parallel_scans = slots, dash_url, "m9-trawler listen mode started");
+
+    if slots == 1 {
+        run_worker_loop(
+            http.clone(),
+            dash_url.to_string(),
+            api_key.to_string(),
+            base_id,
+        )
+        .await;
+        return Ok(());
+    }
+
+    let mut handles = Vec::with_capacity(slots);
+    for idx in 0..slots {
+        let worker_id = format!("{base_id}-{idx}");
+        handles.push(tokio::spawn(run_worker_loop(
+            http.clone(),
+            dash_url.to_string(),
+            api_key.to_string(),
+            worker_id,
+        )));
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
+    Ok(())
 }
 
 /// Scans a single image for CI/CD gating: returns `0` if clean, `2` if Critical/High CVEs exist, `1` on error.
@@ -231,8 +269,27 @@ async fn run_k8s_scan(
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Resolves Tokio worker threads for `m9-trawler` (`TOKIO_WORKER_THREADS`, default `2`, clamped `1..=16`).
+fn resolve_worker_threads(env_override: Option<&str>) -> usize {
+    env_override
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(2)
+        .clamp(1, 16)
+}
+
+fn main() -> ExitCode {
+    let workers = resolve_worker_threads(std::env::var("TOKIO_WORKER_THREADS").ok().as_deref());
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+    else {
+        return ExitCode::from(1);
+    };
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     let debug = std::env::var("DEBUG").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let default_level = if debug {
         LevelFilter::DEBUG
@@ -281,7 +338,7 @@ async fn main() -> ExitCode {
                 .or_else(|_| std::env::var("M9_PARALLEL_SCANNERS"))
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(2);
+                .unwrap_or(1);
             if let Err(err) = run_listen_mode(&http, &dash_url, &api_key, parallel).await {
                 tracing::error!(error = %err, "listen mode exited with error");
                 return ExitCode::from(1);
@@ -320,5 +377,18 @@ async fn main() -> ExitCode {
             tracing::error!(command = other, "unknown subcommand");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trawler_worker_threads_defaults_and_clamps() {
+        assert_eq!(resolve_worker_threads(None), 2);
+        assert_eq!(resolve_worker_threads(Some("0")), 1);
+        assert_eq!(resolve_worker_threads(Some("4")), 4);
+        assert_eq!(resolve_worker_threads(Some("99")), 16);
     }
 }
