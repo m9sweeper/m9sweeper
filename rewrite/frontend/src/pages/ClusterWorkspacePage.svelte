@@ -7,50 +7,145 @@
 	import SvgChart from '../lib/components/SvgChart.svelte';
 	import YamlEditor from '../lib/components/YamlEditor.svelte';
 	import JsonSchemaForm from '../lib/components/JsonSchemaForm.svelte';
+	import Modal from '../lib/components/Modal.svelte';
+	import Icon, { type IconName } from '../lib/components/Icon.svelte';
 	import ClusterReportsTab from './ClusterReportsTab.svelte';
+	import { formatDate } from '../lib/utils/format';
 
 	interface Props {
 		clusterId: number;
 		section: string;
 	}
 
+	interface KubesecRule {
+		id: string;
+		selector: string;
+		reason: string;
+		points: number;
+	}
+
+	interface KubesecResult {
+		object: string;
+		valid: boolean;
+		score: number;
+		scoring: {
+			critical?: KubesecRule[];
+			advise?: KubesecRule[];
+			passed?: KubesecRule[];
+		};
+	}
+
 	let { clusterId, section }: Props = $props();
 
-	const TABS = [
-		{ id: 'summary', label: 'Summary' },
-		{ id: 'info', label: 'Info' },
-		{ id: 'images', label: 'Images' },
-		{ id: 'kubernetes-namespaces', label: 'Namespaces & Pods' },
-		{ id: 'gatekeeper', label: 'Gatekeeper' },
-		{ id: 'kubesec', label: 'Kubesec' },
-		{ id: 'falco', label: 'Falco' },
-		{ id: 'kubebench', label: 'kube-bench' },
-		{ id: 'kubehunter', label: 'Cluster Pentest' },
-		{ id: 'reports', label: 'Reports' }
+	const TABS: Array<{ id: string; label: string; icon: IconName }> = [
+		{ id: 'summary', label: 'Summary', icon: 'dashboard' },
+		{ id: 'info', label: 'Info', icon: 'info' },
+		{ id: 'images', label: 'Images', icon: 'images' },
+		{ id: 'kubernetes-namespaces', label: 'Namespaces & Pods', icon: 'pods' },
+		{ id: 'gatekeeper', label: 'Gatekeeper', icon: 'gatekeeper' },
+		{ id: 'kubesec', label: 'Kubesec', icon: 'kubesec' },
+		{ id: 'falco', label: 'Falco', icon: 'falco' },
+		{ id: 'kubebench', label: 'kube-bench', icon: 'bench' },
+		{ id: 'kubehunter', label: 'Cluster Pentest', icon: 'pentest' },
+		{ id: 'reports', label: 'Reports', icon: 'reports' }
 	];
+
+	const HARDENED_YAML = `apiVersion: v1
+kind: Pod
+metadata:
+  name: hardened-app
+  namespace: production
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10500
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: ghcr.io/m9sweeper/dash:2.0.0
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests: { cpu: "50m", memory: "48Mi" }
+        limits: { cpu: "500m", memory: "192Mi" }
+`;
+
+	const PRIVILEGED_YAML = `apiVersion: v1
+kind: Pod
+metadata:
+  name: insecure-debug-pod
+spec:
+  hostNetwork: true
+  hostPID: true
+  containers:
+    - name: debug
+      image: docker.io/library/ubuntu:latest
+      securityContext:
+        privileged: true
+        allowPrivilegeEscalation: true
+`;
 
 	let cluster = $state<Record<string, unknown> | null>(null);
 	let images = $state<Array<Record<string, unknown>>>([]);
 	let namespaces = $state<Array<Record<string, unknown>>>([]);
 	let pods = $state<Array<Record<string, unknown>>>([]);
+	let podsSummary = $state<{ compliant: number; nonCompliant: number; total: number; compliancePercentage: number }>({
+		compliant: 0,
+		nonCompliant: 0,
+		total: 0,
+		compliancePercentage: 100
+	});
 	let events = $state<Array<Record<string, unknown>>>([]);
 	let blueprints = $state<Array<{ name: string; yaml: string }>>([]);
 	let falcoEvents = $state<Array<Record<string, unknown>>>([]);
+	let falcoSettings = $state<Record<string, unknown> | null>(null);
 	let kubeBenchReports = $state<Array<Record<string, unknown>>>([]);
+	let benchOptions = $state<string[]>([]);
+	let selectedBenchTarget = $state('eks');
 	let pentestReports = $state<Array<Record<string, unknown>>>([]);
 	let pentestManifest = $state<Record<string, string> | null>(null);
 
-	// Kubesec state
-	let kubesecYaml = $state(
-		'apiVersion: v1\nkind: Pod\nmetadata:\n  name: demo-pod\nspec:\n  securityContext:\n    runAsNonRoot: true\n  containers:\n    - name: app\n      image: nginx:1.27-alpine\n      securityContext:\n        readOnlyRootFilesystem: true\n        allowPrivilegeEscalation: false\n'
-	);
-	let kubesecResults = $state<Array<Record<string, unknown>>>([]);
+	// Filters & Modals
+	let imageSearch = $state('');
+	let runningOnly = $state(false);
+	let newImageRef = $state('');
+	let selectedImageDetail = $state<Record<string, unknown> | null>(null);
+	let selectedPodDetail = $state<Record<string, unknown> | null>(null);
+	let selectedFalcoEvent = $state<Record<string, unknown> | null>(null);
+	let falcoPriorityFilter = $state('');
 
-	// Gatekeeper dynamic schema demo
+	// Kubesec state
+	let kubesecYaml = $state(HARDENED_YAML);
+	let kubesecResults = $state<KubesecResult[]>([]);
+
+	// Gatekeeper dynamic schema
+	let gkTemplate = $state('k8srequiredlabels');
 	let gkParams = $state<Record<string, unknown>>({ labels: ['app.kubernetes.io/name'] });
 
-	// Add image quick form
-	let newImageRef = $state('');
+	let filteredImages = $derived(
+		images.filter((img) => {
+			if (runningOnly && !img.runningInCluster) return false;
+			if (imageSearch.trim()) {
+				const ref = `${img.url}/${img.name}:${img.tag}`.toLowerCase();
+				if (!ref.includes(imageSearch.trim().toLowerCase())) return false;
+			}
+			return true;
+		})
+	);
+
+	let filteredFalco = $derived(
+		falcoEvents.filter((ev) => {
+			if (falcoPriorityFilter && String(ev.priority ?? '').toLowerCase() !== falcoPriorityFilter.toLowerCase()) {
+				return false;
+			}
+			return true;
+		})
+	);
 
 	let severityTotals = $derived.by(() => {
 		let crit = 0,
@@ -78,21 +173,44 @@
 				images = await api.get<Array<Record<string, unknown>>>(`/api/clusters/${cid}/images`);
 			}
 			if (sec === 'summary') {
-				events = await api.get<Array<Record<string, unknown>>>(`/api/clusters/${cid}/events`);
+				const [ev, ps] = await Promise.all([
+					api.get<Array<Record<string, unknown>>>(`/api/clusters/${cid}/events`),
+					api.get<{ compliant: number; nonCompliant: number; total: number; compliancePercentage: number }>(
+						`/api/k8s-pods/summary?clusterId=${cid}`
+					)
+				]);
+				events = ev;
+				podsSummary = ps;
 			} else if (sec === 'kubernetes-namespaces') {
-				namespaces = await api.get<Array<Record<string, unknown>>>(`/api/namespaces?clusterId=${cid}`);
-				pods = await api.get<Array<Record<string, unknown>>>(`/api/k8s-pods?clusterId=${cid}`);
+				const [ns, p] = await Promise.all([
+					api.get<Array<Record<string, unknown>>>(`/api/namespaces?clusterId=${cid}`),
+					api.get<Array<Record<string, unknown>>>(`/api/k8s-pods?clusterId=${cid}`)
+				]);
+				namespaces = ns;
+				pods = p;
 			} else if (sec === 'gatekeeper') {
 				blueprints = await api.get<Array<{ name: string; yaml: string }>>(
 					`/api/clusters/${cid}/gatekeeper/constraint-template-blueprints`
 				);
 			} else if (sec === 'falco') {
 				falcoEvents = await api.get<Array<Record<string, unknown>>>(`/api/falco?clusterId=${cid}`);
+				api.get<Record<string, unknown>>(`/api/falco/${cid}/findsetting`)
+					.then((s) => (falcoSettings = s))
+					.catch(() => {});
 			} else if (sec === 'kubebench') {
-				kubeBenchReports = await api.get<Array<Record<string, unknown>>>(`/api/kube-bench/cluster/${cid}`);
+				const [rep, opts] = await Promise.all([
+					api.get<Array<Record<string, unknown>>>(`/api/kube-bench/cluster/${cid}`),
+					api.get<string[]>('/api/kube-bench/config/get-options')
+				]);
+				kubeBenchReports = rep;
+				benchOptions = opts;
 			} else if (sec === 'kubehunter') {
-				pentestReports = await api.get<Array<Record<string, unknown>>>(`/api/cluster-pentest/${cid}`);
-				pentestManifest = await api.get<Record<string, string>>('/api/cluster-pentest/config/manifest');
+				const [rep, man] = await Promise.all([
+					api.get<Array<Record<string, unknown>>>(`/api/cluster-pentest/${cid}`),
+					api.get<Record<string, string>>('/api/cluster-pentest/config/manifest')
+				]);
+				pentestReports = rep;
+				pentestManifest = man;
 			}
 		} catch (err) {
 			toast.push('error', err instanceof Error ? err.message : 'Failed to load cluster view');
@@ -127,9 +245,25 @@
 		await loadTab(clusterId, 'images');
 	}
 
+	async function rescanImage(imageId: number) {
+		await api.post(`/api/clusters/${clusterId}/images/${imageId}/rescan`);
+		toast.push('success', 'Rescan queued');
+		await loadTab(clusterId, 'images');
+	}
+
+	async function openImageDetail(imageId: number) {
+		selectedImageDetail = await api.get<Record<string, unknown>>(`/api/clusters/${clusterId}/images/${imageId}`);
+	}
+
+	async function openPodDetail(podName: string, ns: string) {
+		selectedPodDetail = await api.get<Record<string, unknown>>(
+			`/api/k8s-pods/${encodeURIComponent(podName)}?clusterId=${clusterId}&namespace=${encodeURIComponent(ns)}`
+		);
+	}
+
 	async function runKubesec() {
 		try {
-			kubesecResults = await api.post<Array<Record<string, unknown>>>('/api/kubesec', {
+			kubesecResults = await api.post<KubesecResult[]>('/api/kubesec', {
 				manifest: kubesecYaml,
 				fileName: 'manifest.yaml'
 			});
@@ -138,64 +272,132 @@
 			toast.push('error', err instanceof Error ? err.message : 'Kubesec scan failed');
 		}
 	}
+
+	async function deployConstraint() {
+		try {
+			await api.post(
+				`/api/clusters/${clusterId}/gatekeeper/constraint-templates/${gkTemplate}/constraints`,
+				{ parameters: gkParams }
+			);
+			toast.push('success', `Constraint submitted for ${gkTemplate}`);
+		} catch (err) {
+			toast.push('error', err instanceof Error ? err.message : 'Constraint deploy failed');
+		}
+	}
+
+	async function saveFalcoSettings() {
+		if (!falcoSettings) return;
+		await api.post(`/api/falco/${clusterId}/settings`, falcoSettings);
+		toast.push('success', 'Cluster Falco notification settings saved');
+	}
 </script>
 
-<div class="space-y-4">
-	<div class="flex flex-wrap items-center justify-between gap-2">
-		<div>
-			<h1 class="text-2xl font-bold" data-testid="cluster-title">
-				{cluster?.name ?? `Cluster #${clusterId}`}
-			</h1>
-			<p class="text-xs opacity-70">
-				Webhook: <strong>{cluster?.isEnforcementEnabled ? 'Enforcing' : 'Monitor'}</strong>
-			</p>
+<div class="space-y-5">
+	<!-- Cluster Header Strip -->
+	<div class="bg-base-100 border border-base-300/80 rounded-2xl shadow-xs p-4 flex flex-wrap items-center justify-between gap-3">
+		<div class="flex items-center gap-3">
+			<div class="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center">
+				<Icon name="cluster" class="w-5 h-5" />
+			</div>
+			<div>
+				<div class="flex items-center gap-2">
+					<h1 class="text-xl font-extrabold tracking-tight" data-testid="cluster-title">
+						{cluster?.name ?? `Cluster #${clusterId}`}
+					</h1>
+					<span
+						class="badge badge-sm font-semibold {cluster?.isEnforcementEnabled
+							? 'badge-success badge-soft'
+							: 'badge-ghost'}"
+					>
+						{cluster?.isEnforcementEnabled ? 'Webhook Enforcing' : 'Monitor Mode'}
+					</span>
+				</div>
+				<p class="text-xs opacity-60">Cluster #{clusterId} · Kubernetes 1.34–1.38 Workspace</p>
+			</div>
 		</div>
+		<button type="button" class="btn btn-ghost btn-xs" onclick={() => router.navigate('/private/dashboard')}>
+			← All Clusters
+		</button>
 	</div>
 
-	<div role="tablist" class="tabs tabs-bordered flex-wrap">
+	<!-- Sub-navigation Tabs -->
+	<div role="tablist" class="tabs tabs-bordered flex-nowrap overflow-x-auto bg-base-100 rounded-box px-2 pt-1 border border-base-300/80">
 		{#each TABS as tab}
 			<button
 				type="button"
 				role="tab"
-				class="tab {section === tab.id ? 'tab-active font-semibold' : ''}"
+				class="tab gap-1.5 text-xs whitespace-nowrap px-2.5 {section === tab.id ? 'tab-active font-semibold text-primary' : 'opacity-75 hover:opacity-100'}"
 				data-testid={`cluster-tab-${tab.id}`}
 				onclick={() => router.navigate(`/private/clusters/${clusterId}/${tab.id}`)}
 			>
+				<Icon name={tab.icon} class="w-3.5 h-3.5 shrink-0" />
 				{tab.label}
 			</button>
 		{/each}
 	</div>
 
+	<!-- TAB: SUMMARY -->
 	{#if section === 'summary'}
-		<div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-			<div class="stats shadow border border-base-300">
-				<div class="stat">
-					<div class="stat-title">Tracked Images</div>
-					<div class="stat-value text-primary">{images.length}</div>
-				</div>
+		<div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+			<div class="m9-card p-4">
+				<div class="text-xs font-semibold uppercase opacity-60">Tracked Images</div>
+				<div class="text-3xl font-extrabold text-primary tabular-nums mt-1">{images.length}</div>
 			</div>
-			<div class="stats shadow border border-base-300">
-				<div class="stat">
-					<div class="stat-title">Critical CVEs</div>
-					<div class="stat-value text-error">{severityTotals[0].value}</div>
-				</div>
+			<div class="m9-card p-4">
+				<div class="text-xs font-semibold uppercase opacity-60">Critical CVEs</div>
+				<div class="text-3xl font-extrabold text-error tabular-nums mt-1">{severityTotals[0].value}</div>
 			</div>
-			<div class="stats shadow border border-base-300">
-				<div class="stat">
-					<div class="stat-title">Cluster Events</div>
-					<div class="stat-value">{events.length}</div>
-				</div>
+			<div class="m9-card p-4">
+				<div class="text-xs font-semibold uppercase opacity-60">Pod Compliance</div>
+				<div class="text-3xl font-extrabold text-success tabular-nums mt-1">{podsSummary.compliancePercentage}%</div>
+				<div class="text-xs opacity-60">{podsSummary.compliant}/{podsSummary.total} pods compliant</div>
+			</div>
+			<div class="m9-card p-4">
+				<div class="text-xs font-semibold uppercase opacity-60">Cluster Events</div>
+				<div class="text-3xl font-extrabold tabular-nums mt-1">{events.length}</div>
 			</div>
 		</div>
-		<SvgChart title="Vulnerability Severity Distribution" data={severityTotals} mode="bar" />
+
+		<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+			<SvgChart title="Vulnerability Severity Distribution" data={severityTotals} mode="bar" />
+			<SvgChart
+				title="Pod Compliance Overview"
+				mode="donut"
+				data={[
+					{ label: 'Compliant', value: podsSummary.compliant, color: '#10b981' },
+					{ label: 'Non-Compliant', value: podsSummary.nonCompliant, color: '#ef4444' }
+				]}
+			/>
+		</div>
+
+		{#if events.length > 0}
+			<div class="m9-card overflow-x-auto">
+				<div class="px-4 py-3 border-b border-base-200 font-semibold text-sm">Recent Cluster Events</div>
+				<table class="table table-sm table-zebra">
+					<thead><tr><th>Level</th><th>Type</th><th>Description</th><th>Time</th></tr></thead>
+					<tbody>
+						{#each events.slice(0, 10) as ev}
+							<tr>
+								<td><span class="badge badge-xs badge-outline">{ev.level}</span></td>
+								<td class="text-xs font-medium">{ev.type}</td>
+								<td class="text-xs">{ev.description}</td>
+								<td class="text-xs opacity-65">{formatDate(String(ev.createdAt ?? ''))}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+		{/if}
+
+	<!-- TAB: INFO -->
 	{:else if section === 'info'}
-		<div class="card bg-base-100 border border-base-300 p-5 space-y-4 max-w-2xl">
+		<div class="m9-card p-6 space-y-5 max-w-2xl">
 			<h2 class="font-bold text-lg">Enforcement & Admission Controls</h2>
 			<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
-				<div class="flex items-center justify-between">
+				<div class="flex items-center justify-between p-3 rounded-lg bg-base-200/60">
 					<div>
-						<div class="font-medium text-sm">Validating Admission Webhook (`AdmissionReview v1`)</div>
-						<div class="text-xs opacity-70">Blocks unscanned or non-compliant Pods at admission time</div>
+						<div class="font-semibold text-sm">Validating Admission Webhook (AdmissionReview v1)</div>
+						<div class="text-xs opacity-65">Inspects containers, initContainers & ephemeralContainers at admission time</div>
 					</div>
 					<input
 						type="checkbox"
@@ -204,10 +406,10 @@
 						onchange={(e) => toggleWebhook((e.currentTarget as HTMLInputElement).checked)}
 					/>
 				</div>
-				<div class="flex items-center justify-between">
+				<div class="flex items-center justify-between p-3 rounded-lg bg-base-200/60">
 					<div>
-						<div class="font-medium text-sm">Image Scanning Enforcement</div>
-						<div class="text-xs opacity-70">Require passing Trivy policy scans</div>
+						<div class="font-semibold text-sm">Image Scanning Enforcement</div>
+						<div class="text-xs opacity-65">Require passing Trivy policy compliance for all running workloads</div>
 					</div>
 					<input
 						type="checkbox"
@@ -218,92 +420,150 @@
 				</div>
 			</RoleGate>
 		</div>
+
+	<!-- TAB: IMAGES -->
 	{:else if section === 'images'}
-		<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
-			<form class="flex gap-2" onsubmit={addImage}>
-				<input
-					class="input input-bordered input-sm flex-1 max-w-md"
-					placeholder="Add image (e.g. docker.io/library/nginx:1.27-alpine)"
-					bind:value={newImageRef}
-					required
-				/>
-				<button type="submit" class="btn btn-primary btn-sm">+ Queue Scan</button>
-			</form>
-		</RoleGate>
-		<div class="overflow-x-auto bg-base-100 rounded-box border border-base-300">
+		<div class="flex flex-wrap items-center justify-between gap-3">
+			<div class="flex flex-wrap items-center gap-2">
+				<label class="input input-bordered input-sm flex items-center gap-2 w-56">
+					<Icon name="search" class="w-3.5 h-3.5 opacity-60" />
+					<input type="search" placeholder="Filter images..." class="grow" bind:value={imageSearch} />
+				</label>
+				<label class="label cursor-pointer gap-2 text-xs">
+					<input type="checkbox" class="checkbox checkbox-xs" bind:checked={runningOnly} />
+					Running only
+				</label>
+			</div>
+			<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
+				<form class="flex gap-2" onsubmit={addImage}>
+					<input
+						class="input input-bordered input-sm w-64"
+						placeholder="Add image (e.g. docker.io/library/nginx:1.27)"
+						bind:value={newImageRef}
+						required
+					/>
+					<button type="submit" class="btn btn-primary btn-sm">+ Queue Scan</button>
+				</form>
+			</RoleGate>
+		</div>
+
+		<div class="m9-card overflow-x-auto">
 			<table class="table table-sm table-zebra">
 				<thead>
 					<tr>
-						<th>Image</th>
+						<th>Image Reference</th>
 						<th>Status</th>
 						<th>Critical</th>
 						<th>High</th>
 						<th>Medium</th>
 						<th>Low</th>
+						<th>Actions</th>
 					</tr>
 				</thead>
 				<tbody>
-					{#each images as img}
+					{#each filteredImages as img}
 						<tr>
-							<td class="font-mono text-xs">{img.url}/{img.name}:{img.tag}</td>
+							<td class="font-mono text-xs font-medium">{img.url}/{img.name}:{img.tag}</td>
 							<td>
 								{#if img.scanQueued}
-									<span class="badge badge-info badge-xs">Queued</span>
+									<span class="badge badge-info badge-soft badge-xs">Queued</span>
 								{:else}
-									<span class="badge badge-success badge-xs">Scanned</span>
+									<span class="badge badge-success badge-soft badge-xs">Scanned</span>
 								{/if}
 							</td>
 							<td><SeverityBadge severity="CRITICAL" count={Number(img.criticalIssues ?? 0)} /></td>
 							<td><SeverityBadge severity="HIGH" count={Number(img.majorIssues ?? 0)} /></td>
 							<td><SeverityBadge severity="MEDIUM" count={Number(img.mediumIssues ?? 0)} /></td>
 							<td><SeverityBadge severity="LOW" count={Number(img.lowIssues ?? 0)} /></td>
+							<td class="flex gap-1">
+								<button type="button" class="btn btn-ghost btn-xs" onclick={() => openImageDetail(Number(img.id))}>
+									Inspect
+								</button>
+								<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
+									<button type="button" class="btn btn-ghost btn-xs" onclick={() => rescanImage(Number(img.id))}>
+										<Icon name="refresh" class="w-3 h-3" /> Rescan
+									</button>
+								</RoleGate>
+							</td>
 						</tr>
 					{/each}
 				</tbody>
 			</table>
 		</div>
+
+	<!-- TAB: NAMESPACES & PODS -->
 	{:else if section === 'kubernetes-namespaces'}
-		<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-			<div class="card bg-base-100 border border-base-300 p-4">
-				<h2 class="font-bold mb-2">Namespaces ({namespaces.length})</h2>
-				<ul class="space-y-1 text-sm">
+		<div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+			<div class="m9-card p-4 lg:col-span-1">
+				<h2 class="font-bold text-sm mb-3">Namespaces ({namespaces.length})</h2>
+				<ul class="space-y-1.5 text-sm">
 					{#each namespaces as ns}
-						<li class="flex justify-between">
-							<span>{ns.name}</span>
-							<span class="badge badge-xs {ns.compliant ? 'badge-success' : 'badge-error'}">
+						<li class="flex items-center justify-between p-2 rounded-lg bg-base-200/50">
+							<span class="font-mono text-xs">{ns.name}</span>
+							<span class="badge badge-xs {ns.compliant ? 'badge-success badge-soft' : 'badge-error badge-soft'}">
 								{ns.compliant ? 'Compliant' : 'Non-Compliant'}
 							</span>
 						</li>
 					{/each}
 				</ul>
 			</div>
-			<div class="card bg-base-100 border border-base-300 p-4">
-				<h2 class="font-bold mb-2">Pods ({pods.length})</h2>
-				<ul class="space-y-1 text-sm">
-					{#each pods as pod}
-						<li class="flex justify-between">
-							<span class="font-mono text-xs">{pod.namespace}/{pod.name}</span>
-							<span class="badge badge-xs {pod.compliant ? 'badge-success' : 'badge-error'}">{pod.podStatus}</span>
-						</li>
-					{/each}
-				</ul>
+			<div class="m9-card p-4 lg:col-span-2 overflow-x-auto">
+				<h2 class="font-bold text-sm mb-3">Running Pods ({pods.length})</h2>
+				<table class="table table-xs table-zebra">
+					<thead><tr><th>Namespace / Pod</th><th>Phase</th><th>Compliance</th><th></th></tr></thead>
+					<tbody>
+						{#each pods as pod}
+							<tr>
+								<td class="font-mono text-xs">{pod.namespace}/{pod.name}</td>
+								<td><span class="badge badge-ghost badge-xs">{pod.podStatus}</span></td>
+								<td>
+									<span class="badge badge-xs {pod.compliant ? 'badge-success badge-soft' : 'badge-error badge-soft'}">
+										{pod.compliant ? 'Pass' : 'Fail'}
+									</span>
+								</td>
+								<td>
+									<button
+										type="button"
+										class="btn btn-ghost btn-xs"
+										onclick={() => openPodDetail(String(pod.name), String(pod.namespace))}
+									>
+										Containers
+									</button>
+								</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
 			</div>
 		</div>
+
+	<!-- TAB: GATEKEEPER -->
 	{:else if section === 'gatekeeper'}
 		<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-			<div class="card bg-base-100 border border-base-300 p-4 space-y-2">
-				<h2 class="font-bold">Embedded Rego v1 Blueprints ({blueprints.length})</h2>
+			<div class="m9-card p-5 space-y-3">
+				<div class="flex items-center justify-between">
+					<h2 class="font-bold">Embedded Rego v1 Blueprints ({blueprints.length})</h2>
+					<span class="badge badge-primary badge-soft badge-xs">templates.gatekeeper.sh/v1</span>
+				</div>
 				{#each blueprints as bp}
-					<details class="collapse collapse-arrow bg-base-200">
-						<summary class="collapse-title text-sm font-medium">{bp.name}</summary>
+					<details class="collapse collapse-arrow bg-base-200/70 rounded-lg">
+						<summary class="collapse-title text-sm font-semibold">{bp.name}</summary>
 						<div class="collapse-content">
-							<pre class="text-xs overflow-x-auto">{bp.yaml}</pre>
+							<pre class="text-xs overflow-x-auto bg-base-100 p-3 rounded border border-base-300">{bp.yaml}</pre>
 						</div>
 					</details>
 				{/each}
 			</div>
-			<div class="card bg-base-100 border border-base-300 p-4 space-y-3">
-				<h2 class="font-bold">Constraint Parameters (`JsonSchemaForm`)</h2>
+			<div class="m9-card p-5 space-y-4">
+				<h2 class="font-bold">Deploy Constraint</h2>
+				<label class="form-control">
+					<span class="label-text text-xs font-semibold">Constraint Template</span>
+					<select class="select select-bordered select-sm" bind:value={gkTemplate}>
+						{#each blueprints as bp}
+							<option value={bp.name}>{bp.name}</option>
+						{/each}
+					</select>
+				</label>
 				<JsonSchemaForm
 					schema={{
 						type: 'object',
@@ -313,71 +573,263 @@
 					}}
 					bind:value={gkParams}
 				/>
+				<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
+					<button type="button" class="btn btn-primary btn-sm" onclick={deployConstraint}>
+						Deploy Constraint
+					</button>
+				</RoleGate>
 			</div>
 		</div>
+
+	<!-- TAB: KUBESEC -->
 	{:else if section === 'kubesec'}
 		<div class="space-y-4">
-			<YamlEditor bind:value={kubesecYaml} label="Kubernetes Pod / Deployment YAML (Scored Natively in Rust)" />
-			<button type="button" class="btn btn-primary btn-sm" data-testid="kubesec-run-btn" onclick={runKubesec}>
-				Score Manifest
-			</button>
+			<div class="m9-card p-5 space-y-4">
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<div>
+						<h2 class="font-bold">Native Pure-Rust Kubesec Analyzer</h2>
+						<p class="text-xs opacity-65">Zero external sidecar — scores Pod, Deployment, DaemonSet, StatefulSet, Job & CronJob manifests in-process</p>
+					</div>
+					<div class="flex gap-1.5">
+						<button type="button" class="btn btn-xs btn-outline" onclick={() => (kubesecYaml = HARDENED_YAML)}>
+							Load Hardened Pod
+						</button>
+						<button type="button" class="btn btn-xs btn-outline btn-error" onclick={() => (kubesecYaml = PRIVILEGED_YAML)}>
+							Load Privileged Pod
+						</button>
+					</div>
+				</div>
+				<YamlEditor bind:value={kubesecYaml} label="Kubernetes YAML Manifest" rows={9} />
+				<div>
+					<button type="button" class="btn btn-primary btn-sm gap-1.5 w-fit" data-testid="kubesec-run-btn" onclick={runKubesec}>
+						<Icon name="kubesec" class="w-4 h-4" /> Score Manifest
+					</button>
+				</div>
+			</div>
+
 			{#each kubesecResults as res}
-				<div class="card bg-base-100 border border-base-300 p-4">
+				<div class="m9-card p-5 space-y-4">
 					<div class="flex items-center justify-between">
-						<h3 class="font-bold">{res.object}</h3>
-						<span class="badge badge-lg {Number(res.score) >= 0 ? 'badge-success' : 'badge-error'}">
+						<div>
+							<h3 class="font-bold text-lg">{res.object}</h3>
+							<p class="text-xs opacity-65">
+								{(res.scoring?.critical?.length ?? 0)} critical · {(res.scoring?.advise?.length ?? 0)} advise · {(res.scoring?.passed?.length ?? 0)} passed
+							</p>
+						</div>
+						<span class="badge badge-lg font-extrabold tabular-nums {res.score >= 0 ? 'badge-success' : 'badge-error'}">
 							Score: {res.score}
 						</span>
 					</div>
+
+					{#if (res.scoring?.critical?.length ?? 0) > 0}
+						<div class="space-y-1.5">
+							<div class="text-xs font-bold uppercase text-error">Critical Findings</div>
+							<div class="overflow-x-auto rounded-lg border border-error/30">
+								<table class="table table-xs">
+									<thead><tr><th>Rule</th><th>Selector</th><th>Reason</th><th>Points</th></tr></thead>
+									<tbody>
+										{#each res.scoring.critical ?? [] as r}
+											<tr>
+												<td class="font-semibold text-error">{r.id}</td>
+												<td class="font-mono text-[11px]">{r.selector}</td>
+												<td class="text-xs">{r.reason}</td>
+												<td class="font-bold text-error tabular-nums">{r.points}</td>
+											</tr>
+										{/each}
+									</tbody>
+								</table>
+							</div>
+						</div>
+					{/if}
+
+					{#if (res.scoring?.advise?.length ?? 0) > 0}
+						<div class="space-y-1.5">
+							<div class="text-xs font-bold uppercase text-warning">Recommendations (Advise)</div>
+							<div class="overflow-x-auto rounded-lg border border-warning/30">
+								<table class="table table-xs">
+									<thead><tr><th>Rule</th><th>Selector</th><th>Reason</th><th>Potential</th></tr></thead>
+									<tbody>
+										{#each res.scoring.advise ?? [] as r}
+											<tr>
+												<td class="font-semibold">{r.id}</td>
+												<td class="font-mono text-[11px]">{r.selector}</td>
+												<td class="text-xs">{r.reason}</td>
+												<td class="font-semibold text-warning tabular-nums">+{r.points}</td>
+											</tr>
+										{/each}
+									</tbody>
+								</table>
+							</div>
+						</div>
+					{/if}
+
+					{#if (res.scoring?.passed?.length ?? 0) > 0}
+						<div class="space-y-1.5">
+							<div class="text-xs font-bold uppercase text-success">Passed Controls</div>
+							<div class="overflow-x-auto rounded-lg border border-success/30">
+								<table class="table table-xs">
+									<thead><tr><th>Rule</th><th>Selector</th><th>Reason</th><th>Points</th></tr></thead>
+									<tbody>
+										{#each res.scoring.passed ?? [] as r}
+											<tr>
+												<td class="font-semibold text-success">{r.id}</td>
+												<td class="font-mono text-[11px]">{r.selector}</td>
+												<td class="text-xs">{r.reason}</td>
+												<td class="font-bold text-success tabular-nums">+{r.points}</td>
+											</tr>
+										{/each}
+									</tbody>
+								</table>
+							</div>
+						</div>
+					{/if}
 				</div>
 			{/each}
 		</div>
+
+	<!-- TAB: FALCO -->
 	{:else if section === 'falco'}
-		<div class="flex justify-between items-center">
-			<h2 class="font-bold">Falco Runtime Security Events ({falcoEvents.length})</h2>
-			<a href={`/api/falco/download?clusterId=${clusterId}`} class="btn btn-outline btn-sm" data-testid="falco-download-csv">
-				Download CSV
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<div class="flex items-center gap-2">
+				<h2 class="font-bold">Falco Runtime Events ({filteredFalco.length})</h2>
+				<select class="select select-bordered select-xs" bind:value={falcoPriorityFilter}>
+					<option value="">All Priorities</option>
+					<option value="Emergency">Emergency</option>
+					<option value="Critical">Critical</option>
+					<option value="Warning">Warning</option>
+					<option value="Notice">Notice</option>
+				</select>
+			</div>
+			<a href={`/api/falco/download?clusterId=${clusterId}`} class="btn btn-outline btn-xs gap-1.5" data-testid="falco-download-csv">
+				<Icon name="download" class="w-3.5 h-3.5" /> Download CSV
 			</a>
 		</div>
-		<div class="overflow-x-auto bg-base-100 rounded-box border border-base-300">
+
+		<div class="m9-card overflow-x-auto">
 			<table class="table table-sm table-zebra">
-				<thead><tr><th>Priority</th><th>Rule</th><th>Namespace / Pod</th><th>Message</th></tr></thead>
+				<thead><tr><th>Priority</th><th>Rule</th><th>Namespace / Pod</th><th>Message</th><th></th></tr></thead>
 				<tbody>
-					{#each falcoEvents as ev}
+					{#each filteredFalco as ev}
 						<tr>
-							<td><span class="badge badge-warning badge-xs">{ev.priority}</span></td>
-							<td class="font-medium text-xs">{ev.rule}</td>
+							<td><SeverityBadge severity={String(ev.priority ?? 'WARNING')} /></td>
+							<td class="font-semibold text-xs">{ev.rule}</td>
 							<td class="font-mono text-xs">{ev.namespace}/{ev.container}</td>
 							<td class="text-xs opacity-80">{ev.message}</td>
+							<td>
+								<button type="button" class="btn btn-ghost btn-xs" onclick={() => (selectedFalcoEvent = ev)}>
+									JSON
+								</button>
+							</td>
 						</tr>
 					{/each}
 				</tbody>
 			</table>
 		</div>
+
+		{#if falcoSettings}
+			<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
+				<div class="m9-card p-5 space-y-3 max-w-xl">
+					<h3 class="font-bold text-sm">Cluster Falco Email Notifications</h3>
+					<label class="label cursor-pointer justify-start gap-3">
+						<input type="checkbox" class="toggle toggle-sm toggle-primary" bind:checked={falcoSettings.sendNotificationAnomaly as boolean} />
+						<span class="label-text text-xs">Send email alerts on new Falco anomalies</span>
+					</label>
+					<button type="button" class="btn btn-primary btn-xs" onclick={saveFalcoSettings}>Save Notification Settings</button>
+				</div>
+			</RoleGate>
+		{/if}
+
+	<!-- TAB: KUBE-BENCH -->
 	{:else if section === 'kubebench'}
-		<div class="card bg-base-100 border border-base-300 p-4 space-y-2">
-			<h2 class="font-bold">CIS kube-bench Reports ({kubeBenchReports.length})</h2>
-			{#if kubeBenchReports.length === 0}
-				<p class="text-sm opacity-70">No kube-bench CIS reports ingested yet.</p>
-			{:else}
-				<ul class="space-y-2 text-xs">
-					{#each kubeBenchReports as r}
-						<li class="p-2 bg-base-200 rounded">{r.uuid} — {JSON.stringify(r.summary)}</li>
+		<div class="m9-card p-5 space-y-4">
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<div>
+					<h2 class="font-bold">CIS Kubernetes Benchmarks (kube-bench)</h2>
+					<p class="text-xs opacity-65">Target profiles: {benchOptions.join(', ') || 'eks, aks, gke, master, node'}</p>
+				</div>
+				<select class="select select-bordered select-xs" bind:value={selectedBenchTarget}>
+					{#each benchOptions as opt}
+						<option value={opt}>{opt.toUpperCase()}</option>
 					{/each}
-				</ul>
-			{/if}
-		</div>
-	{:else if section === 'kubehunter'}
-		<div class="card bg-base-100 border border-base-300 p-4 space-y-3">
-			<h2 class="font-bold">Cluster Pentest (`trivy k8s` + legacy `kube-hunter`)</h2>
-			{#if pentestManifest}
-				<div class="bg-base-200 p-3 rounded font-mono text-xs">
-					{pentestManifest.helmCommand}
+				</select>
+			</div>
+			{#if kubeBenchReports.length === 0}
+				<p class="text-sm opacity-70">No kube-bench reports ingested yet. Post results to <code>POST /api/kube-bench/{clusterId}</code>.</p>
+			{:else}
+				<div class="overflow-x-auto">
+					<table class="table table-sm table-zebra">
+						<thead><tr><th>Report ID</th><th>Summary</th><th>Timestamp</th></tr></thead>
+						<tbody>
+							{#each kubeBenchReports as r}
+								<tr>
+									<td class="font-mono text-xs">{r.uuid}</td>
+									<td class="font-mono text-xs">{JSON.stringify(r.summary)}</td>
+									<td class="text-xs opacity-65">{formatDate(String(r.createdAt ?? ''))}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
 				</div>
 			{/if}
-			<p class="text-xs opacity-70">Reports stored: {pentestReports.length}</p>
 		</div>
+
+	<!-- TAB: CLUSTER PENTEST -->
+	{:else if section === 'kubehunter'}
+		<div class="m9-card p-5 space-y-4">
+			<div>
+				<h2 class="font-bold">Cluster Pentest (trivy k8s + legacy kube-hunter)</h2>
+				<p class="text-xs opacity-65">Powered by the built-in m9-trawler k8s-scan CronJob with backward-compatible kube-hunter report ingestion.</p>
+			</div>
+			{#if pentestManifest}
+				<div class="bg-base-200 p-3 rounded-lg font-mono text-xs flex items-center justify-between gap-2">
+					<span class="truncate">{pentestManifest.helmCommand}</span>
+					<button
+						type="button"
+						class="btn btn-ghost btn-xs shrink-0"
+						onclick={() => navigator.clipboard?.writeText(pentestManifest?.helmCommand ?? '')}
+					>
+						Copy
+					</button>
+				</div>
+			{/if}
+			<p class="text-xs opacity-70">Ingested reports: <strong>{pentestReports.length}</strong></p>
+		</div>
+
+	<!-- TAB: REPORTS -->
 	{:else if section === 'reports'}
 		<ClusterReportsTab {clusterId} />
 	{/if}
 </div>
+
+<!-- Image Scan Detail Modal -->
+<Modal open={selectedImageDetail !== null} title="Image Scan Details" onclose={() => (selectedImageDetail = null)}>
+	{#if selectedImageDetail}
+		<div class="space-y-3 text-xs">
+			<div class="font-mono font-semibold">{selectedImageDetail.url}/{selectedImageDetail.name}:{selectedImageDetail.tag}</div>
+			<div class="flex gap-2">
+				<SeverityBadge severity="CRITICAL" count={Number(selectedImageDetail.criticalIssues ?? 0)} />
+				<SeverityBadge severity="HIGH" count={Number(selectedImageDetail.majorIssues ?? 0)} />
+				<SeverityBadge severity="MEDIUM" count={Number(selectedImageDetail.mediumIssues ?? 0)} />
+				<SeverityBadge severity="LOW" count={Number(selectedImageDetail.lowIssues ?? 0)} />
+			</div>
+			<pre class="bg-base-200 p-3 rounded overflow-x-auto max-h-64">{JSON.stringify(selectedImageDetail.scanResults ?? [], null, 2)}</pre>
+		</div>
+	{/if}
+</Modal>
+
+<!-- Pod Containers Detail Modal -->
+<Modal open={selectedPodDetail !== null} title="Pod Containers" onclose={() => (selectedPodDetail = null)}>
+	{#if selectedPodDetail}
+		<div class="space-y-2 text-xs">
+			<div class="font-mono font-semibold">{selectedPodDetail.namespace}/{selectedPodDetail.name}</div>
+			<pre class="bg-base-200 p-3 rounded overflow-x-auto max-h-64">{JSON.stringify(selectedPodDetail.containers ?? [], null, 2)}</pre>
+		</div>
+	{/if}
+</Modal>
+
+<!-- Falco JSON Detail Modal -->
+<Modal open={selectedFalcoEvent !== null} title="Falco Event Details" onclose={() => (selectedFalcoEvent = null)}>
+	{#if selectedFalcoEvent}
+		<pre class="bg-base-200 p-3 rounded text-xs overflow-x-auto max-h-80">{JSON.stringify(selectedFalcoEvent, null, 2)}</pre>
+	{/if}
+</Modal>

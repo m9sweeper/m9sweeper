@@ -43,8 +43,8 @@ test.describe('Cluster Workspace Full Parity (10 Tabs + 8 Reports)', () => {
 	test('lists all 5 embedded Rego v1 Gatekeeper blueprints', async ({ page }) => {
 		await page.goto('/private/clusters/1/gatekeeper');
 		await expect(page.getByText('Embedded Rego v1 Blueprints (5)')).toBeVisible();
-		await expect(page.getByText('k8srequiredlabels', { exact: true })).toBeVisible();
-		await expect(page.getByText('k8spspprivilegedcontainer', { exact: true })).toBeVisible();
+		await expect(page.locator('summary', { hasText: 'k8srequiredlabels' })).toBeVisible();
+		await expect(page.locator('summary', { hasText: 'k8spspprivilegedcontainer' })).toBeVisible();
 	});
 
 	test('queues an image for Trivy scan and verifies Reports + Printable Security Audit Report', async ({ page }) => {

@@ -12,3 +12,5 @@ export function formatDateTime(iso: string | Date): string {
 		timeStyle: 'short'
 	}).format(d);
 }
+
+export const formatDate = formatDateTime;

@@ -32,6 +32,7 @@ async function main() {
 	// 1. Login
 	await page.goto(`${BASE_URL}/public/login`, { waitUntil: 'networkidle' });
 	await pause(700);
+	await page.screenshot({ path: path.join(SCREENSHOTS_DIR, 'login-light.png') });
 	await page.getByTestId('login-email').fill('super.admin@m9sweeper.io');
 	await page.getByTestId('login-password').fill('ChangeMeImmediately!2026');
 	await page.getByTestId('login-submit').click();
@@ -43,8 +44,10 @@ async function main() {
 	// 2. Cluster Summary & Images
 	await page.goto(`${BASE_URL}/private/clusters/1/summary`, { waitUntil: 'networkidle' });
 	await pause(900);
+	await page.screenshot({ path: path.join(SCREENSHOTS_DIR, 'cluster-summary-light.png') });
 	await page.getByTestId('cluster-tab-images').click();
 	await pause(900);
+	await page.screenshot({ path: path.join(SCREENSHOTS_DIR, 'cluster-images-light.png') });
 
 	// 3. Gatekeeper Rego v1 Blueprints
 	await page.getByTestId('cluster-tab-gatekeeper').click();
@@ -53,21 +56,25 @@ async function main() {
 
 	// 4. Native Rust Kubesec live scoring
 	await page.getByTestId('cluster-tab-kubesec').click();
-	await pause(600);
+	await pause(500);
 	await page.getByTestId('kubesec-run-btn').click();
 	await page.getByText(/Score:/).waitFor({ state: 'visible' });
 	await pause(1000);
-	await page.screenshot({ path: path.join(SCREENSHOTS_DIR, 'kubesec-light.png') });
+	await page.screenshot({ path: path.join(SCREENSHOTS_DIR, 'kubesec-light.png'), fullPage: true });
 
-	// 5. Reports & Org Policies
+	// 5. Reports & Org Exceptions
 	await page.getByTestId('cluster-tab-reports').click();
 	await pause(800);
-	await page.goto(`${BASE_URL}/private/policies`, { waitUntil: 'networkidle' });
+	await page.screenshot({ path: path.join(SCREENSHOTS_DIR, 'reports-light.png') });
+	await page.goto(`${BASE_URL}/private/exceptions`, { waitUntil: 'networkidle' });
 	await pause(800);
+	await page.screenshot({ path: path.join(SCREENSHOTS_DIR, 'org-exceptions-light.png') });
 
 	// 6. Dark mode toggle
 	await page.getByTestId('theme-toggle').click();
+	await page.goto(`${BASE_URL}/private/dashboard`, { waitUntil: 'networkidle' });
 	await pause(900);
+	await page.screenshot({ path: path.join(SCREENSHOTS_DIR, 'dashboard-dark.png') });
 
 	// 7. Embedded /docs search
 	await page.goto(`${BASE_URL}/docs/`, { waitUntil: 'networkidle' });

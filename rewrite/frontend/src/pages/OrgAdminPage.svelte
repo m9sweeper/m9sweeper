@@ -5,6 +5,7 @@
 	import { toast } from '../lib/stores/toast.svelte';
 	import Modal from '../lib/components/Modal.svelte';
 	import RoleGate from '../lib/components/RoleGate.svelte';
+	import Icon from '../lib/components/Icon.svelte';
 
 	export type OrgSection =
 		| 'policies'
@@ -24,9 +25,14 @@
 	let { section }: Props = $props();
 
 	let rows = $state<Array<Record<string, unknown>>>([]);
+	let search = $state('');
 	let loading = $state(false);
 	let modalOpen = $state(false);
 	let revealedApiKey = $state<string | null>(null);
+	let auditDetail = $state<Record<string, unknown> | null>(null);
+	let commentsException = $state<Record<string, unknown> | null>(null);
+	let comments = $state<Array<Record<string, unknown>>>([]);
+	let newComment = $state('');
 
 	// Shared form fields
 	let formName = $state('');
@@ -49,6 +55,13 @@
 		{ id: 'audit-logs', label: 'Audit Logs', roles: ['SUPER_ADMIN'] },
 		{ id: 'settings', label: 'Settings', roles: ['SUPER_ADMIN'] }
 	];
+
+	let filteredRows = $derived(
+		rows.filter((r) => {
+			if (!search.trim()) return true;
+			return JSON.stringify(r).toLowerCase().includes(search.trim().toLowerCase());
+		})
+	);
 
 	async function loadSection(sec: OrgSection) {
 		loading = true;
@@ -144,15 +157,13 @@
 					providerType: formExtra1 || formType,
 					isActive: formBool1,
 					isRedirectable: formType !== 'LDAP',
-					authConfig: formType === 'LDAP'
-						? { url: formExtra2, userSearchBase: formDesc, usernameAttribute: 'uid', defaultUserAuthority: 'READ_ONLY' }
-						: { clientId: formExtra2, authorizationUri: formDesc, accessScopes: 'openid email profile' }
+					authConfig:
+						formType === 'LDAP'
+							? { url: formExtra2, userSearchBase: formDesc, usernameAttribute: 'uid', defaultUserAuthority: 'READ_ONLY' }
+							: { clientId: formExtra2, authorizationUri: formDesc, accessScopes: 'openid email profile' }
 				});
 			} else if (section === 'api-key') {
-				const res = await api.post<{ apiKey?: string }>('/api/api-key', {
-					name: formName,
-					isActive: true
-				});
+				const res = await api.post<{ apiKey?: string }>('/api/api-key', { name: formName, isActive: true });
 				if (res.apiKey) revealedApiKey = res.apiKey;
 			} else if (section === 'settings') {
 				await api.put('/api/settings/site', [{ name: formName, value: formDesc }]);
@@ -163,6 +174,34 @@
 		} catch (err) {
 			toast.push('error', err instanceof Error ? err.message : 'Save failed');
 		}
+	}
+
+	async function approveException(row: Record<string, unknown>) {
+		await api.put(`/api/exceptions/${row.id}`, {
+			title: row.title,
+			reason: row.reason ?? '',
+			exceptionType: row.type ?? 'policy',
+			status: 'active',
+			issueIdentifier: row.issueIdentifier ?? '',
+			imageMatch: row.imageMatch ?? '%',
+			altSeverity: row.altSeverity ?? null,
+			startDate: row.startDate ?? new Date().toISOString().slice(0, 10)
+		});
+		toast.push('success', 'Exception approved & activated');
+		await loadSection('exceptions');
+	}
+
+	async function openComments(row: Record<string, unknown>) {
+		commentsException = row;
+		comments = await api.get<Array<Record<string, unknown>>>(`/api/comments/exception/${row.id}`);
+	}
+
+	async function addComment(e: Event) {
+		e.preventDefault();
+		if (!commentsException || !newComment.trim()) return;
+		await api.post('/api/comments', { exceptionId: Number(commentsException.id), content: newComment.trim() });
+		newComment = '';
+		comments = await api.get<Array<Record<string, unknown>>>(`/api/comments/exception/${commentsException.id}`);
 	}
 
 	async function deleteRow(id: unknown) {
@@ -188,34 +227,42 @@
 	}
 </script>
 
-<div class="space-y-4">
-	<div class="flex flex-wrap items-center justify-between gap-2">
-		<h1 class="text-2xl font-bold">Organization Administration</h1>
-		<div class="flex gap-2">
+<div class="space-y-5">
+	<div class="flex flex-wrap items-center justify-between gap-3">
+		<div>
+			<h1 class="text-2xl font-extrabold tracking-tight">Organization Administration</h1>
+			<p class="text-xs opacity-65">Manage global security policies, exceptions, registries, identity providers & audit trails</p>
+		</div>
+		<div class="flex items-center gap-2">
+			<label class="input input-bordered input-sm flex items-center gap-2 w-48">
+				<Icon name="search" class="w-3.5 h-3.5 opacity-60" />
+				<input type="search" placeholder="Filter..." class="grow" bind:value={search} />
+			</label>
 			{#if section === 'audit-logs'}
-				<a href="/api/audit-logs/download" class="btn btn-outline btn-sm" data-testid="audit-download-csv">
-					Download CSV
+				<a href="/api/audit-logs/download" class="btn btn-outline btn-sm gap-1.5" data-testid="audit-download-csv">
+					<Icon name="download" class="w-4 h-4" /> Download CSV
 				</a>
 			{:else}
 				<button
 					type="button"
-					class="btn btn-primary btn-sm"
+					class="btn btn-primary btn-sm gap-1.5"
 					data-testid="org-create-btn"
 					onclick={openCreateModal}
 				>
-					+ Add {section === 'exceptions' && !auth.isAdminOrAbove ? 'Exception Request' : 'New'}
+					<Icon name="plus" class="w-4 h-4" />
+					Add {section === 'exceptions' && !auth.isAdminOrAbove ? 'Exception Request' : 'New'}
 				</button>
 			{/if}
 		</div>
 	</div>
 
-	<div role="tablist" class="tabs tabs-bordered flex-wrap">
+	<div role="tablist" class="tabs tabs-bordered flex-wrap bg-base-100 rounded-box px-2 pt-1 border border-base-300/80">
 		{#each TABS as tab}
 			{#if auth.hasRole(tab.roles)}
 				<button
 					type="button"
 					role="tab"
-					class="tab {section === tab.id ? 'tab-active font-semibold' : ''}"
+					class="tab text-xs sm:text-sm {section === tab.id ? 'tab-active font-semibold text-primary' : 'opacity-75'}"
 					data-testid={`org-tab-${tab.id}`}
 					onclick={() => router.navigate(`/private/${tab.id}`)}
 				>
@@ -226,35 +273,54 @@
 	</div>
 
 	{#if loading}
-		<div class="py-12 text-center"><span class="loading loading-spinner loading-md"></span></div>
-	{:else if rows.length === 0}
-		<div class="alert text-sm">No records found for this section yet.</div>
+		<div class="py-12 text-center"><span class="loading loading-spinner loading-md text-primary"></span></div>
+	{:else if filteredRows.length === 0}
+		<div class="m9-card p-8 text-center text-sm opacity-70">No records found for this section yet.</div>
 	{:else}
-		<div class="overflow-x-auto bg-base-100 rounded-box border border-base-300">
+		<div class="m9-card overflow-x-auto">
 			<table class="table table-sm table-zebra">
 				<thead>
 					<tr>
-						<th>ID / Name</th>
+						<th>Name / Identifier</th>
 						<th>Details</th>
-						<th>Status / Meta</th>
-						<th>Actions</th>
+						<th>Status / Type</th>
+						<th class="text-right">Actions</th>
 					</tr>
 				</thead>
 				<tbody>
-					{#each rows as row}
+					{#each filteredRows as row}
 						<tr>
-							<td class="font-medium">
+							<td class="font-semibold">
 								{row.name ?? row.title ?? row.email ?? row.authName ?? row.falcoRule ?? row.entityType ?? `#${row.id}`}
 							</td>
 							<td class="text-xs opacity-80">
-								{row.description ?? row.reason ?? row.hostname ?? row.keyPrefix ?? row.value ?? row.eventType ?? row.providerType ?? '—'}
+								{#if section === 'exceptions'}
+									<span class="font-mono">{row.issueIdentifier || 'All CVEs'}</span> · {row.imageMatch || '*'}
+									{#if row.altSeverity}<span class="badge badge-warning badge-xs ml-1">→ {row.altSeverity}</span>{/if}
+								{:else if section === 'policies'}
+									{row.description || '—'} · TempEx: {row.tempExceptionEnabled ? `${row.tempExceptionDays}d` : 'Off'}
+								{:else}
+									{row.description ?? row.reason ?? row.hostname ?? row.keyPrefix ?? row.value ?? row.eventType ?? row.providerType ?? '—'}
+								{/if}
 							</td>
 							<td>
-								<span class="badge badge-sm badge-outline">
-									{row.status ?? row.authType ?? row.action ?? (row.enabled === false ? 'disabled' : 'active')}
+								<span class="badge badge-sm badge-soft {row.status === 'review' ? 'badge-warning' : 'badge-primary'}">
+									{row.status ?? row.authType ?? row.action ?? (row.enforcement ? 'enforcing' : row.enabled === false ? 'disabled' : 'active')}
 								</span>
 							</td>
-							<td>
+							<td class="text-right space-x-1">
+								{#if section === 'exceptions'}
+									<button type="button" class="btn btn-ghost btn-xs" onclick={() => openComments(row)}>Comments</button>
+									{#if row.status === 'review'}
+										<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
+											<button type="button" class="btn btn-success btn-xs btn-soft" onclick={() => approveException(row)}>
+												Approve
+											</button>
+										</RoleGate>
+									{/if}
+								{:else if section === 'audit-logs'}
+									<button type="button" class="btn btn-ghost btn-xs" onclick={() => (auditDetail = row)}>Inspect JSON</button>
+								{/if}
 								<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
 									{#if section !== 'audit-logs' && section !== 'settings' && section !== 'users'}
 										<button type="button" class="btn btn-ghost btn-xs text-error" onclick={() => deleteRow(row.id)}>
@@ -271,10 +337,11 @@
 	{/if}
 </div>
 
+<!-- Create Modal -->
 <Modal open={modalOpen} title={`Create ${section}`} onclose={() => (modalOpen = false)}>
 	<form class="space-y-3" onsubmit={submitCreate}>
 		<label class="form-control">
-			<span class="label-text text-xs">
+			<span class="label-text text-xs font-semibold">
 				{section === 'users' ? 'First Name' : section === 'exceptions' ? 'Title' : section === 'falco' ? 'Falco Rule Name' : 'Name'}
 			</span>
 			<input class="input input-bordered input-sm" required bind:value={formName} />
@@ -283,7 +350,7 @@
 		{#if section === 'exceptions'}
 			<div class="grid grid-cols-2 gap-2">
 				<label class="form-control">
-					<span class="label-text text-xs">Exception Type</span>
+					<span class="label-text text-xs font-semibold">Exception Type</span>
 					<select class="select select-bordered select-sm" bind:value={formType}>
 						<option value="policy">Policy</option>
 						<option value="override">Override (Severity Downgrade)</option>
@@ -292,7 +359,7 @@
 				</label>
 				{#if formType === 'override'}
 					<label class="form-control">
-						<span class="label-text text-xs">Override Severity</span>
+						<span class="label-text text-xs font-semibold">Override Severity</span>
 						<select class="select select-bordered select-sm" bind:value={formAltSeverity}>
 							<option value="LOW">LOW</option>
 							<option value="NEGLIGIBLE">NEGLIGIBLE</option>
@@ -351,14 +418,11 @@
 	</form>
 </Modal>
 
+<!-- One-Time API Key Reveal Modal -->
 <Modal open={revealedApiKey !== null} title="API Key Created (Shown Once)" onclose={() => (revealedApiKey = null)}>
 	<div class="space-y-3">
-		<div class="alert alert-warning text-xs">
-			Copy this API key now. For security, it will never be displayed again.
-		</div>
-		<code class="block p-3 bg-base-200 rounded font-mono text-xs break-all" data-testid="revealed-api-key">
-			{revealedApiKey}
-		</code>
+		<div class="alert alert-warning text-xs">Copy this API key now. For security, it will never be displayed again.</div>
+		<code class="block p-3 bg-base-200 rounded font-mono text-xs break-all" data-testid="revealed-api-key">{revealedApiKey}</code>
 		<button
 			type="button"
 			class="btn btn-primary btn-sm"
@@ -369,5 +433,31 @@
 		>
 			Copy Key
 		</button>
+	</div>
+</Modal>
+
+<!-- Audit Log JSON Inspector Modal -->
+<Modal open={auditDetail !== null} title="Audit Event Payload" onclose={() => (auditDetail = null)}>
+	{#if auditDetail}
+		<pre class="bg-base-200 p-3 rounded text-xs overflow-x-auto max-h-80">{JSON.stringify(auditDetail, null, 2)}</pre>
+	{/if}
+</Modal>
+
+<!-- Exception Comments Modal -->
+<Modal open={commentsException !== null} title={`Comments — ${commentsException?.title ?? ''}`} onclose={() => (commentsException = null)}>
+	<div class="space-y-3">
+		{#if comments.length === 0}
+			<p class="text-xs opacity-60">No comments yet.</p>
+		{:else}
+			<ul class="space-y-2 max-h-60 overflow-y-auto">
+				{#each comments as c}
+					<li class="p-2.5 rounded-lg bg-base-200 text-xs">{c.content}</li>
+				{/each}
+			</ul>
+		{/if}
+		<form class="flex gap-2" onsubmit={addComment}>
+			<input class="input input-bordered input-sm flex-1" placeholder="Add review comment..." bind:value={newComment} required />
+			<button type="submit" class="btn btn-primary btn-sm">Post</button>
+		</form>
 	</div>
 </Modal>

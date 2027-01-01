@@ -7,6 +7,7 @@ docker compose -f docker/compose.yaml up -d
 
 export DATABASE_URL="postgres://m9sweeper:m9sweeper_dev_password@127.0.0.1:5432/m9sweeper"
 export SERVER_BASE_URL="http://127.0.0.1:3000"
+su - jacob -c "source \$HOME/.cargo/env && cd /mnt/c/Users/jacob/projects/m9sweeper/rewrite && CARGO_TARGET_DIR=/home/jacob/.m9-target cargo build --release --target x86_64-unknown-linux-musl -p m9-dash"
 BIN="/home/jacob/.m9-target/x86_64-unknown-linux-musl/release/m9-dash"
 
 "$BIN" cli database:wait
