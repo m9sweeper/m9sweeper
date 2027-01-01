@@ -258,11 +258,22 @@ async fn ingest_falco_event(
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    // Check ignore rules
+    // Check ignore rules (respecting rule name, optional image pattern, and cluster scope)
     let ignored: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM falco_rules WHERE deleted_at IS NULL AND action = 'ignore' AND falco_rule = $1)",
+        "SELECT EXISTS(
+            SELECT 1 FROM falco_rules r
+            WHERE r.deleted_at IS NULL
+              AND r.action = 'ignore'
+              AND r.falco_rule = $1
+              AND (r.image = '' OR $2 LIKE r.image OR $2 ILIKE '%' || r.image || '%')
+              AND (r.all_clusters = TRUE OR EXISTS(
+                  SELECT 1 FROM falco_rules_cluster rc WHERE rc.falco_rule_id = r.id AND rc.cluster_id = $3
+              ))
+        )",
     )
     .bind(rule)
+    .bind(image)
+    .bind(cluster_id)
     .fetch_one(&state.db)
     .await
     .unwrap_or(false);
@@ -291,11 +302,22 @@ async fn ingest_falco_event(
     .fetch_one(&state.db)
     .await?;
 
-    // Check silence rules & cluster alert throttling
+    // Check silence rules & cluster alert throttling (respecting image pattern & cluster scope)
     let silenced: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM falco_rules WHERE deleted_at IS NULL AND action = 'silence' AND falco_rule = $1)",
+        "SELECT EXISTS(
+            SELECT 1 FROM falco_rules r
+            WHERE r.deleted_at IS NULL
+              AND r.action = 'silence'
+              AND r.falco_rule = $1
+              AND (r.image = '' OR $2 LIKE r.image OR $2 ILIKE '%' || r.image || '%')
+              AND (r.all_clusters = TRUE OR EXISTS(
+                  SELECT 1 FROM falco_rules_cluster rc WHERE rc.falco_rule_id = r.id AND rc.cluster_id = $3
+              ))
+        )",
     )
     .bind(rule)
+    .bind(image)
+    .bind(cluster_id)
     .fetch_one(&state.db)
     .await
     .unwrap_or(false);

@@ -484,8 +484,11 @@ async fn get_image_scan_detail(
     .ok_or_else(|| AppError::NotFound("image not found".into()))?;
 
     let scans = sqlx::query(
-        "SELECT id, scanner_id, scanner_name, policy_id, policy_status, critical_issues, major_issues, medium_issues, low_issues, negligible_issues, finished_at
-         FROM image_scan_results WHERE image_id = $1 ORDER BY finished_at DESC LIMIT 20",
+        "SELECT sr.id, sr.scanner_id, COALESCE(sc.name, 'TRIVY') AS scanner_name, sr.policy_id, sr.policy_status,
+                sr.critical_issues, sr.major_issues, sr.medium_issues, sr.low_issues, sr.negligible_issues, sr.finished_at
+         FROM image_scan_results sr
+         LEFT JOIN scanners sc ON sc.id = sr.scanner_id
+         WHERE sr.image_id = $1 ORDER BY sr.finished_at DESC LIMIT 20",
     )
     .bind(image_id)
     .fetch_all(&state.db)

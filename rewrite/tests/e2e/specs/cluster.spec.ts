@@ -40,18 +40,35 @@ test.describe('Cluster Workspace Full Parity (10 Tabs + 8 Reports)', () => {
 		await expect(page.getByText(/Score:/)).toBeVisible();
 	});
 
-	test('lists all 5 embedded Rego v1 Gatekeeper blueprints', async ({ page }) => {
+	test('lists all 5 embedded Rego v1 Gatekeeper blueprints and live status + enforcement selector', async ({ page }) => {
 		await page.goto('/private/clusters/1/gatekeeper');
+		await expect(page.getByTestId('gk-status-badge')).toBeVisible();
+		await expect(page.getByTestId('gk-enforcement-select')).toBeVisible();
 		await expect(page.getByText('Embedded Rego v1 Blueprints (5)')).toBeVisible();
 		await expect(page.locator('summary', { hasText: 'k8srequiredlabels' })).toBeVisible();
 		await expect(page.locator('summary', { hasText: 'k8spspprivilegedcontainer' })).toBeVisible();
 	});
 
-	test('queues an image for Trivy scan and verifies Reports + Printable Security Audit Report', async ({ page }) => {
+	test('verifies Falco UI: events table, full notification settings form, and Falcosidekick webhook setup', async ({ page }) => {
+		await page.goto('/private/clusters/1/falco');
+		await expect(page.getByTestId('falco-settings-card')).toBeVisible();
+		await expect(page.getByTestId('falco-webhook-setup')).toBeVisible();
+		await expect(page.getByTestId('falco-webhook-setup')).toContainText('/api/falco/1/create');
+		await page.getByTestId('falco-save-settings-btn').click();
+		await expect(page.getByText('Cluster Falco notification settings saved')).toBeVisible();
+	});
+
+	test('queues an image for Trivy scan, triggers Scan All, inspects CVE modal, and verifies Reports + Printable Security Audit Report', async ({ page }) => {
 		await page.goto('/private/clusters/1/images');
 		await page.getByPlaceholder(/Add image/).fill('docker.io/library/alpine:3.21');
 		await page.getByRole('button', { name: '+ Queue Scan' }).click();
 		await expect(page.getByText('Image queued for Trivy scan')).toBeVisible();
+
+		await page.getByTestId('scan-all-btn').click();
+		await expect(page.getByText(/Queued \d+ image/)).toBeVisible();
+
+		await page.getByRole('button', { name: 'Inspect' }).first().click();
+		await expect(page.getByText('Image Scan Details & CVEs')).toBeVisible();
 
 		await page.goto('/private/clusters/1/reports');
 		await page.getByRole('button', { name: 'Worst Images' }).click();

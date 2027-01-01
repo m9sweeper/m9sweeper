@@ -102,8 +102,19 @@ spec:
 	});
 	let events = $state<Array<Record<string, unknown>>>([]);
 	let blueprints = $state<Array<{ name: string; yaml: string }>>([]);
+	let gkStatus = $state<{ installed: boolean; apiVersion: string | null; templates: Array<{ name: string; kind: string }> }>({
+		installed: false,
+		apiVersion: null,
+		templates: []
+	});
+	let gkConstraintName = $state('');
+	let gkEnforcementAction = $state<'dryrun' | 'warn' | 'deny'>('dryrun');
 	let falcoEvents = $state<Array<Record<string, unknown>>>([]);
 	let falcoSettings = $state<Record<string, unknown> | null>(null);
+	let relatedFalcoEvents = $state<Array<Record<string, unknown>>>([]);
+	let selectedImageIssues = $state<Array<Record<string, unknown>>>([]);
+	let selectedScanResultId = $state<number | null>(null);
+	const FALCO_SEVERITIES = ['Emergency', 'Alert', 'Critical', 'Error', 'Warning', 'Notice'];
 	let kubeBenchReports = $state<Array<Record<string, unknown>>>([]);
 	let benchOptions = $state<string[]>([]);
 	let selectedBenchTarget = $state('eks');
@@ -189,9 +200,18 @@ spec:
 				namespaces = ns;
 				pods = p;
 			} else if (sec === 'gatekeeper') {
-				blueprints = await api.get<Array<{ name: string; yaml: string }>>(
-					`/api/clusters/${cid}/gatekeeper/constraint-template-blueprints`
-				);
+				const [bps, st] = await Promise.all([
+					api.get<Array<{ name: string; yaml: string }>>(
+						`/api/clusters/${cid}/gatekeeper/constraint-template-blueprints`
+					),
+					api
+						.get<{ installed: boolean; apiVersion: string | null; templates: Array<{ name: string; kind: string }> }>(
+							`/api/clusters/${cid}/gatekeeper`
+						)
+						.catch(() => ({ installed: false, apiVersion: null, templates: [] }))
+				]);
+				blueprints = bps;
+				gkStatus = st;
 			} else if (sec === 'falco') {
 				falcoEvents = await api.get<Array<Record<string, unknown>>>(`/api/falco?clusterId=${cid}`);
 				api.get<Record<string, unknown>>(`/api/falco/${cid}/findsetting`)
@@ -251,8 +271,68 @@ spec:
 		await loadTab(clusterId, 'images');
 	}
 
+	async function scanAllImages() {
+		try {
+			const res = await api.post<{ queued: number }>(`/api/clusters/${clusterId}/images/scan-all`);
+			toast.push('success', `Queued ${res.queued} image(s) for Trivy scan`);
+			await loadTab(clusterId, 'images');
+		} catch (err) {
+			toast.push('error', err instanceof Error ? err.message : 'Bulk scan failed');
+		}
+	}
+
 	async function openImageDetail(imageId: number) {
-		selectedImageDetail = await api.get<Record<string, unknown>>(`/api/clusters/${clusterId}/images/${imageId}`);
+		selectedImageIssues = [];
+		selectedScanResultId = null;
+		const detail = await api.get<Record<string, unknown>>(`/api/clusters/${clusterId}/images/${imageId}`);
+		selectedImageDetail = detail;
+		const results = (detail.scanResults as Array<Record<string, unknown>> | undefined) ?? [];
+		if (results.length > 0 && results[0].id) {
+			selectedScanResultId = Number(results[0].id);
+			selectedImageIssues = await api
+				.get<Array<Record<string, unknown>>>(`/api/images/scan/issues/${selectedScanResultId}`)
+				.catch(() => []);
+		}
+	}
+
+	async function openFalcoDetail(ev: Record<string, unknown>) {
+		selectedFalcoEvent = ev;
+		relatedFalcoEvents = [];
+		const sig = String(ev.anomalySignature ?? '');
+		if (sig) {
+			relatedFalcoEvents = await api
+				.get<Array<Record<string, unknown>>>(`/api/falco?clusterId=${clusterId}&signature=${encodeURIComponent(sig)}`)
+				.catch(() => []);
+		}
+	}
+
+	async function deployTemplateBlueprint(bp: { name: string; yaml: string }) {
+		try {
+			await api.post(`/api/clusters/${clusterId}/gatekeeper/constraint-templates`, { yaml: bp.yaml });
+			toast.push('success', `Deployed ConstraintTemplate ${bp.name}`);
+			await loadTab(clusterId, 'gatekeeper');
+		} catch (err) {
+			toast.push('error', err instanceof Error ? err.message : 'Template deploy failed');
+		}
+	}
+
+	async function deleteGatekeeperTemplate(name: string) {
+		try {
+			await api.del(`/api/clusters/${clusterId}/gatekeeper/constraint-templates/${encodeURIComponent(name)}`);
+			toast.push('success', `Deleted ConstraintTemplate ${name}`);
+			await loadTab(clusterId, 'gatekeeper');
+		} catch (err) {
+			toast.push('error', err instanceof Error ? err.message : 'Template delete failed');
+		}
+	}
+
+	function toggleFalcoSeverity(sev: string) {
+		if (!falcoSettings) return;
+		const cur = Array.isArray(falcoSettings.severityLevel) ? [...(falcoSettings.severityLevel as string[])] : [];
+		const idx = cur.indexOf(sev);
+		if (idx >= 0) cur.splice(idx, 1);
+		else cur.push(sev);
+		falcoSettings = { ...falcoSettings, severityLevel: cur };
 	}
 
 	async function openPodDetail(podName: string, ns: string) {
@@ -277,7 +357,11 @@ spec:
 		try {
 			await api.post(
 				`/api/clusters/${clusterId}/gatekeeper/constraint-templates/${gkTemplate}/constraints`,
-				{ parameters: gkParams }
+				{
+					name: gkConstraintName.trim() || undefined,
+					enforcementAction: gkEnforcementAction,
+					parameters: gkParams
+				}
 			);
 			toast.push('success', `Constraint submitted for ${gkTemplate}`);
 		} catch (err) {
@@ -435,15 +519,25 @@ spec:
 				</label>
 			</div>
 			<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
-				<form class="flex gap-2" onsubmit={addImage}>
-					<input
-						class="input input-bordered input-sm w-64"
-						placeholder="Add image (e.g. docker.io/library/nginx:1.27)"
-						bind:value={newImageRef}
-						required
-					/>
-					<button type="submit" class="btn btn-primary btn-sm">+ Queue Scan</button>
-				</form>
+				<div class="flex flex-wrap items-center gap-2">
+					<button
+						type="button"
+						class="btn btn-outline btn-sm gap-1.5"
+						data-testid="scan-all-btn"
+						onclick={scanAllImages}
+					>
+						<Icon name="refresh" class="w-3.5 h-3.5" /> Scan All
+					</button>
+					<form class="flex gap-2" onsubmit={addImage}>
+						<input
+							class="input input-bordered input-sm w-64"
+							placeholder="Add image (e.g. docker.io/library/nginx:1.27)"
+							bind:value={newImageRef}
+							required
+						/>
+						<button type="submit" class="btn btn-primary btn-sm">+ Queue Scan</button>
+					</form>
+				</div>
 			</RoleGate>
 		</div>
 
@@ -539,6 +633,40 @@ spec:
 
 	<!-- TAB: GATEKEEPER -->
 	{:else if section === 'gatekeeper'}
+		<div class="m9-card p-4 flex flex-wrap items-center justify-between gap-3">
+			<div class="flex items-center gap-2">
+				<span class="font-bold text-sm">OPA Gatekeeper Cluster Status:</span>
+				<span class="badge badge-sm {gkStatus.installed ? 'badge-success badge-soft' : 'badge-warning badge-soft'}" data-testid="gk-status-badge">
+					{gkStatus.installed ? `Installed (${gkStatus.apiVersion})` : 'CRDs Not Installed in Cluster'}
+				</span>
+			</div>
+			<span class="text-xs opacity-65">Active Templates: <strong>{gkStatus.templates.length}</strong></span>
+		</div>
+
+		{#if gkStatus.templates.length > 0}
+			<div class="m9-card overflow-x-auto">
+				<div class="px-4 py-2.5 border-b border-base-200 font-semibold text-xs uppercase opacity-70">Deployed ConstraintTemplates</div>
+				<table class="table table-xs table-zebra">
+					<thead><tr><th>Template Name</th><th>CRD Kind</th><th></th></tr></thead>
+					<tbody>
+						{#each gkStatus.templates as tpl}
+							<tr>
+								<td class="font-mono text-xs">{tpl.name}</td>
+								<td class="text-xs">{tpl.kind}</td>
+								<td class="text-right">
+									<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
+										<button type="button" class="btn btn-ghost btn-xs text-error" onclick={() => deleteGatekeeperTemplate(tpl.name)}>
+											Delete
+										</button>
+									</RoleGate>
+								</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+		{/if}
+
 		<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
 			<div class="m9-card p-5 space-y-3">
 				<div class="flex items-center justify-between">
@@ -548,21 +676,40 @@ spec:
 				{#each blueprints as bp}
 					<details class="collapse collapse-arrow bg-base-200/70 rounded-lg">
 						<summary class="collapse-title text-sm font-semibold">{bp.name}</summary>
-						<div class="collapse-content">
+						<div class="collapse-content space-y-2">
 							<pre class="text-xs overflow-x-auto bg-base-100 p-3 rounded border border-base-300">{bp.yaml}</pre>
+							<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
+								<button type="button" class="btn btn-outline btn-primary btn-xs" onclick={() => deployTemplateBlueprint(bp)}>
+									Deploy Template to Cluster
+								</button>
+							</RoleGate>
 						</div>
 					</details>
 				{/each}
 			</div>
 			<div class="m9-card p-5 space-y-4">
 				<h2 class="font-bold">Deploy Constraint</h2>
+				<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+					<label class="form-control">
+						<span class="label-text text-xs font-semibold">Constraint Template</span>
+						<select class="select select-bordered select-sm" bind:value={gkTemplate}>
+							{#each blueprints as bp}
+								<option value={bp.name}>{bp.name}</option>
+							{/each}
+						</select>
+					</label>
+					<label class="form-control">
+						<span class="label-text text-xs font-semibold">Enforcement Action</span>
+						<select class="select select-bordered select-sm" data-testid="gk-enforcement-select" bind:value={gkEnforcementAction}>
+							<option value="dryrun">dryrun (Audit only)</option>
+							<option value="warn">warn (Kubernetes warning)</option>
+							<option value="deny">deny (Block admission)</option>
+						</select>
+					</label>
+				</div>
 				<label class="form-control">
-					<span class="label-text text-xs font-semibold">Constraint Template</span>
-					<select class="select select-bordered select-sm" bind:value={gkTemplate}>
-						{#each blueprints as bp}
-							<option value={bp.name}>{bp.name}</option>
-						{/each}
-					</select>
+					<span class="label-text text-xs font-semibold">Constraint Name (optional)</span>
+					<input class="input input-bordered input-sm" placeholder={`m9-${gkTemplate}`} bind:value={gkConstraintName} />
 				</label>
 				<JsonSchemaForm
 					schema={{
@@ -716,8 +863,8 @@ spec:
 							<td class="font-mono text-xs">{ev.namespace}/{ev.container}</td>
 							<td class="text-xs opacity-80">{ev.message}</td>
 							<td>
-								<button type="button" class="btn btn-ghost btn-xs" onclick={() => (selectedFalcoEvent = ev)}>
-									JSON
+								<button type="button" class="btn btn-ghost btn-xs" onclick={() => openFalcoDetail(ev)}>
+									Inspect
 								</button>
 							</td>
 						</tr>
@@ -726,18 +873,67 @@ spec:
 			</table>
 		</div>
 
-		{#if falcoSettings}
-			<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
-				<div class="m9-card p-5 space-y-3 max-w-xl">
-					<h3 class="font-bold text-sm">Cluster Falco Email Notifications</h3>
-					<label class="label cursor-pointer justify-start gap-3">
-						<input type="checkbox" class="toggle toggle-sm toggle-primary" bind:checked={falcoSettings.sendNotificationAnomaly as boolean} />
-						<span class="label-text text-xs">Send email alerts on new Falco anomalies</span>
-					</label>
-					<button type="button" class="btn btn-primary btn-xs" onclick={saveFalcoSettings}>Save Notification Settings</button>
+		<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+			{#if falcoSettings}
+				<RoleGate allowed={['SUPER_ADMIN', 'ADMIN']}>
+					<div class="m9-card p-5 space-y-3" data-testid="falco-settings-card">
+						<h3 class="font-bold text-sm">Cluster Falco Email Notifications</h3>
+						<label class="label cursor-pointer justify-start gap-3">
+							<input type="checkbox" class="toggle toggle-sm toggle-primary" bind:checked={falcoSettings.sendNotificationAnomaly as boolean} />
+							<span class="label-text text-xs">Send email alerts on new Falco anomalies</span>
+						</label>
+						<div class="grid grid-cols-2 gap-2">
+							<label class="form-control">
+								<span class="label-text text-xs">Throttle Window (Days)</span>
+								<input type="number" min="1" max="90" class="input input-bordered input-xs" bind:value={falcoSettings.anomalyFrequencyDays} />
+							</label>
+							<label class="form-control">
+								<span class="label-text text-xs">Recipients</span>
+								<select class="select select-bordered select-xs" bind:value={falcoSettings.whoToNotify}>
+									<option value="allAdmin">All Admins</option>
+									<option value="custom">Custom Email List</option>
+								</select>
+							</label>
+						</div>
+						{#if falcoSettings.whoToNotify === 'custom'}
+							<input
+								class="input input-bordered input-xs w-full"
+								placeholder="secops@example.com, oncall@example.com"
+								bind:value={falcoSettings.emailList}
+							/>
+						{/if}
+						<div class="space-y-1">
+							<span class="text-xs font-semibold opacity-75">Alert Severities</span>
+							<div class="flex flex-wrap gap-1.5">
+								{#each FALCO_SEVERITIES as sev}
+									<button
+										type="button"
+										class="btn btn-xs {Array.isArray(falcoSettings.severityLevel) && (falcoSettings.severityLevel as string[]).includes(sev) ? 'btn-primary' : 'btn-outline'}"
+										onclick={() => toggleFalcoSeverity(sev)}
+									>
+										{sev}
+									</button>
+								{/each}
+							</div>
+						</div>
+						<button type="button" class="btn btn-primary btn-xs" data-testid="falco-save-settings-btn" onclick={saveFalcoSettings}>
+							Save Notification Settings
+						</button>
+					</div>
+				</RoleGate>
+			{/if}
+
+			<div class="m9-card p-5 space-y-2.5" data-testid="falco-webhook-setup">
+				<h3 class="font-bold text-sm">Falcosidekick Webhook Integration</h3>
+				<p class="text-xs opacity-70">Point Falcosidekick's <code>webhook.address</code> to this cluster endpoint using a <code>FALCO</code> API key:</p>
+				<div class="bg-base-200 p-2.5 rounded-lg font-mono text-[11px] break-all">
+					POST {typeof window !== 'undefined' ? window.location.origin : ''}/api/falco/{clusterId}/create?key=&lt;FALCO_API_KEY&gt;
 				</div>
-			</RoleGate>
-		{/if}
+				<p class="text-[11px] opacity-60">
+					Tip: Enable <code>dash.falco.bulkhead=true</code> in Helm to run isolated <code>SERVER_MODE=falco-only</code> ingestion pods.
+				</p>
+			</div>
+		</div>
 
 	<!-- TAB: KUBE-BENCH -->
 	{:else if section === 'kubebench'}
@@ -802,17 +998,43 @@ spec:
 </div>
 
 <!-- Image Scan Detail Modal -->
-<Modal open={selectedImageDetail !== null} title="Image Scan Details" onclose={() => (selectedImageDetail = null)}>
+<Modal open={selectedImageDetail !== null} title="Image Scan Details & CVEs" onclose={() => (selectedImageDetail = null)}>
 	{#if selectedImageDetail}
 		<div class="space-y-3 text-xs">
-			<div class="font-mono font-semibold">{selectedImageDetail.url}/{selectedImageDetail.name}:{selectedImageDetail.tag}</div>
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<div class="font-mono font-semibold">{selectedImageDetail.url}/{selectedImageDetail.name}:{selectedImageDetail.tag}</div>
+				{#if selectedScanResultId}
+					<a href={`/api/images/scan/issues/${selectedScanResultId}/download`} class="btn btn-outline btn-xs gap-1">
+						<Icon name="download" class="w-3 h-3" /> Export CVEs CSV
+					</a>
+				{/if}
+			</div>
 			<div class="flex gap-2">
 				<SeverityBadge severity="CRITICAL" count={Number(selectedImageDetail.criticalIssues ?? 0)} />
 				<SeverityBadge severity="HIGH" count={Number(selectedImageDetail.majorIssues ?? 0)} />
 				<SeverityBadge severity="MEDIUM" count={Number(selectedImageDetail.mediumIssues ?? 0)} />
 				<SeverityBadge severity="LOW" count={Number(selectedImageDetail.lowIssues ?? 0)} />
 			</div>
-			<pre class="bg-base-200 p-3 rounded overflow-x-auto max-h-64">{JSON.stringify(selectedImageDetail.scanResults ?? [], null, 2)}</pre>
+			{#if selectedImageIssues.length > 0}
+				<div class="overflow-x-auto max-h-64 rounded-lg border border-base-300">
+					<table class="table table-xs table-zebra">
+						<thead><tr><th>CVE</th><th>Severity</th><th>Package</th><th>Installed</th><th>Fixed</th></tr></thead>
+						<tbody>
+							{#each selectedImageIssues as iss}
+								<tr>
+									<td class="font-mono font-semibold">{iss.cve}</td>
+									<td><SeverityBadge severity={String(iss.severity ?? 'LOW')} /></td>
+									<td class="font-mono">{iss.packageName}</td>
+									<td class="font-mono opacity-75">{iss.installedVersion}</td>
+									<td class="font-mono text-success">{iss.fixedVersion || '—'}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{:else}
+				<p class="opacity-65">No individual CVE rows recorded for the latest scan.</p>
+			{/if}
 		</div>
 	{/if}
 </Modal>
@@ -827,9 +1049,30 @@ spec:
 	{/if}
 </Modal>
 
-<!-- Falco JSON Detail Modal -->
+<!-- Falco JSON & Related Events Detail Modal -->
 <Modal open={selectedFalcoEvent !== null} title="Falco Event Details" onclose={() => (selectedFalcoEvent = null)}>
 	{#if selectedFalcoEvent}
-		<pre class="bg-base-200 p-3 rounded text-xs overflow-x-auto max-h-80">{JSON.stringify(selectedFalcoEvent, null, 2)}</pre>
+		<div class="space-y-3 text-xs">
+			{#if relatedFalcoEvents.length > 0}
+				<div>
+					<div class="font-semibold mb-1">Related Occurrences (Same Anomaly Signature: {relatedFalcoEvents.length})</div>
+					<div class="max-h-32 overflow-y-auto rounded border border-base-300">
+						<table class="table table-xs">
+							<thead><tr><th>Time</th><th>Pod</th><th>Priority</th></tr></thead>
+							<tbody>
+								{#each relatedFalcoEvents.slice(0, 10) as rel}
+									<tr>
+										<td>{formatDate(String(rel.calendarDate ?? ''))}</td>
+										<td class="font-mono">{rel.namespace}/{rel.container}</td>
+										<td><SeverityBadge severity={String(rel.priority ?? 'WARNING')} /></td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+				</div>
+			{/if}
+			<pre class="bg-base-200 p-3 rounded text-xs overflow-x-auto max-h-64">{JSON.stringify(selectedFalcoEvent, null, 2)}</pre>
+		</div>
 	{/if}
 </Modal>
