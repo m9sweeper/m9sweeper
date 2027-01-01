@@ -35,6 +35,16 @@ function asStr(v: unknown, fallback = ''): string {
 	return typeof v === 'string' ? v.trim() : fallback;
 }
 
+function asBool(v: unknown): boolean | null {
+	if (typeof v === 'boolean') return v;
+	if (typeof v === 'string') {
+		const lower = v.trim().toLowerCase();
+		if (lower === 'true') return true;
+		if (lower === 'false') return false;
+	}
+	return null;
+}
+
 function hasAnyRole(userRoles: string[], allowed: string[]): boolean {
 	return userRoles.some((r) => allowed.includes(r));
 }
@@ -192,14 +202,14 @@ export const READ_TOOLS: Record<string, ReadToolSpec> = {
 		description:
 			'Search CycloneDX SBOMs across clusters ("Where is package X running?"), optionally filtering versions < ltVersion (e.g. openssl < 3.0.15). Args: { package: string, ltVersion?: string, clusterId?: number, runningOnly?: boolean }',
 		execute: async (args) => {
-			const pkg = asStr(args.package);
+			const pkg = asStr(args.package) || asStr(args.packageName) || asStr(args.name);
 			if (!pkg) throw new Error('package name is required');
 			const params = new URLSearchParams({ package: pkg });
-			const lt = asStr(args.ltVersion);
+			const lt = asStr(args.ltVersion) || asStr(args.maxVersion) || asStr(args.versionLt);
 			if (lt) params.set('ltVersion', lt);
 			const cid = asPositiveInt(args.clusterId);
 			if (cid) params.set('clusterId', String(cid));
-			if (args.runningOnly === true) params.set('runningOnly', 'true');
+			if (asBool(args.runningOnly) === true) params.set('runningOnly', 'true');
 			return api.get(`/api/sbom/search?${params.toString()}`);
 		}
 	},
@@ -248,8 +258,8 @@ export const ACTION_TOOLS: Record<string, ActionToolSpec> = {
 		requiredRoles: ['SUPER_ADMIN', 'ADMIN'],
 		buildStep: (args, userRoles, idx) => {
 			const cid = asPositiveInt(args.clusterId, 1);
-			const url = asStr(args.url, 'docker.io');
-			const name = asStr(args.name);
+			const url = asStr(args.url) || asStr(args.registry) || 'docker.io';
+			const name = asStr(args.name) || asStr(args.repository) || asStr(args.image);
 			const tag = asStr(args.tag, 'latest');
 			if (!cid || !name) return null;
 			const authorized = hasAnyRole(userRoles, ['SUPER_ADMIN', 'ADMIN']);
@@ -298,16 +308,17 @@ export const ACTION_TOOLS: Record<string, ActionToolSpec> = {
 		requiredRoles: ['SUPER_ADMIN', 'ADMIN'],
 		buildStep: (args, userRoles, idx) => {
 			const cid = asPositiveInt(args.clusterId, 1);
-			if (!cid || typeof args.enabled !== 'boolean') return null;
+			const enabled = asBool(args.enabled) ?? asBool(args.value);
+			if (!cid || enabled === null) return null;
 			const authorized = hasAnyRole(userRoles, ['SUPER_ADMIN', 'ADMIN']);
 			return {
 				id: `step-${idx}`,
 				tool: 'toggle_admission_webhook',
-				title: `${args.enabled ? 'Enable' : 'Disable'} Admission Webhook enforcement on cluster #${cid}`,
+				title: `${enabled ? 'Enable' : 'Disable'} Admission Webhook enforcement on cluster #${cid}`,
 				method: 'PUT',
 				path: `/api/clusters/${cid}/activate-webhook`,
-				body: { value: args.enabled },
-				args,
+				body: { value: enabled },
+				args: { ...args, clusterId: cid, enabled },
 				requiredRoles: ['SUPER_ADMIN', 'ADMIN'],
 				risk: 'high',
 				checked: authorized,
@@ -322,16 +333,17 @@ export const ACTION_TOOLS: Record<string, ActionToolSpec> = {
 		requiredRoles: ['SUPER_ADMIN', 'ADMIN'],
 		buildStep: (args, userRoles, idx) => {
 			const cid = asPositiveInt(args.clusterId, 1);
-			if (!cid || typeof args.enabled !== 'boolean') return null;
+			const enabled = asBool(args.enabled) ?? asBool(args.value);
+			if (!cid || enabled === null) return null;
 			const authorized = hasAnyRole(userRoles, ['SUPER_ADMIN', 'ADMIN']);
 			return {
 				id: `step-${idx}`,
 				tool: 'toggle_image_scanning_enforcement',
-				title: `${args.enabled ? 'Enable' : 'Disable'} Image Scanning Enforcement on cluster #${cid}`,
+				title: `${enabled ? 'Enable' : 'Disable'} Image Scanning Enforcement on cluster #${cid}`,
 				method: 'PUT',
 				path: `/api/clusters/${cid}/activate-image-scanning-enforcement`,
-				body: { value: args.enabled },
-				args,
+				body: { value: enabled },
+				args: { ...args, clusterId: cid, enabled },
 				requiredRoles: ['SUPER_ADMIN', 'ADMIN'],
 				risk: 'high',
 				checked: authorized,
@@ -345,16 +357,21 @@ export const ACTION_TOOLS: Record<string, ActionToolSpec> = {
 		description: 'Create a policy, override, or gatekeeper exception (READ_ONLY creates review request). Args: { title, reason, exceptionType, issueIdentifier?, imageMatch?, altSeverity?, endDate? }',
 		requiredRoles: ['SUPER_ADMIN', 'ADMIN', 'READ_ONLY'],
 		buildStep: (args, userRoles, idx) => {
-			const title = asStr(args.title);
+			const issueIdentifier = asStr(args.issueIdentifier) || asStr(args.cveId) || asStr(args.cve);
+			const title = asStr(args.title) || asStr(args.name) || (issueIdentifier ? `Exception for ${issueIdentifier}` : '');
 			if (!title) return null;
 			const authorized = hasAnyRole(userRoles, ['SUPER_ADMIN', 'ADMIN', 'READ_ONLY']);
+			const rawType = (asStr(args.exceptionType) || asStr(args.type) || 'policy').toLowerCase();
+			const exceptionType = ['policy', 'override', 'gatekeeper'].includes(rawType) ? rawType : 'policy';
+			const rawStatus = asStr(args.status, 'review').toLowerCase();
+			const adminStatus = ['review', 'approved', 'denied'].includes(rawStatus) ? rawStatus : 'review';
 			const body = {
 				title,
 				reason: asStr(args.reason, 'Proposed via AI Copilot'),
-				exceptionType: asStr(args.exceptionType, 'policy'),
-				status: hasAnyRole(userRoles, ['SUPER_ADMIN', 'ADMIN']) ? asStr(args.status, 'review') : 'review',
-				issueIdentifier: asStr(args.issueIdentifier),
-				imageMatch: asStr(args.imageMatch, '%'),
+				exceptionType,
+				status: hasAnyRole(userRoles, ['SUPER_ADMIN', 'ADMIN']) ? adminStatus : 'review',
+				issueIdentifier,
+				imageMatch: asStr(args.imageMatch) || asStr(args.image) || '%',
 				altSeverity: asStr(args.altSeverity) || undefined,
 				startDate: asStr(args.startDate) || new Date().toISOString().slice(0, 10),
 				endDate: asStr(args.endDate) || undefined
@@ -380,7 +397,7 @@ export const ACTION_TOOLS: Record<string, ActionToolSpec> = {
 		description: 'Create an organization image scanning policy. Args: { name, description?, enabled?, enforcement? }',
 		requiredRoles: ['SUPER_ADMIN', 'ADMIN'],
 		buildStep: (args, userRoles, idx) => {
-			const name = asStr(args.name);
+			const name = asStr(args.name) || asStr(args.title);
 			if (!name) return null;
 			const authorized = hasAnyRole(userRoles, ['SUPER_ADMIN', 'ADMIN']);
 			const body = {
@@ -410,8 +427,9 @@ export const ACTION_TOOLS: Record<string, ActionToolSpec> = {
 		description: 'Create a Falco ignore, silence, or email rule. Args: { action: "silence"|"ignore"|"email", falcoRule: string, image?: string }',
 		requiredRoles: ['SUPER_ADMIN', 'ADMIN'],
 		buildStep: (args, userRoles, idx) => {
-			const action = asStr(args.action, 'silence');
-			const falcoRule = asStr(args.falcoRule);
+			const action = asStr(args.action, 'silence').toLowerCase();
+			const falcoRule =
+				asStr(args.falcoRule) || asStr(args.falconRule) || asStr(args.rule) || asStr(args.ruleName);
 			if (!falcoRule || !['silence', 'ignore', 'email'].includes(action)) return null;
 			const authorized = hasAnyRole(userRoles, ['SUPER_ADMIN', 'ADMIN']);
 			const body = {
@@ -445,10 +463,14 @@ export const ACTION_TOOLS: Record<string, ActionToolSpec> = {
 			const cid = asPositiveInt(args.clusterId, 1);
 			if (!cid) return null;
 			const authorized = hasAnyRole(userRoles, ['SUPER_ADMIN', 'ADMIN']);
+			const rawNotify = asStr(args.whoToNotify, 'allAdmin');
+			const whoToNotify = ['allAdmin', 'allClusterAdmin', 'allUser', 'custom'].includes(rawNotify)
+				? rawNotify
+				: 'allAdmin';
 			const body = {
-				sendNotificationAnomaly: Boolean(args.sendNotificationAnomaly),
+				sendNotificationAnomaly: asBool(args.sendNotificationAnomaly) ?? Boolean(args.sendNotificationAnomaly),
 				anomalyFrequencyDays: asPositiveInt(args.anomalyFrequencyDays, 1) ?? 1,
-				whoToNotify: asStr(args.whoToNotify, 'allAdmin'),
+				whoToNotify,
 				emailList: asStr(args.emailList),
 				severityLevel: Array.isArray(args.severityLevel)
 					? args.severityLevel
@@ -476,13 +498,15 @@ export const ACTION_TOOLS: Record<string, ActionToolSpec> = {
 		requiredRoles: ['SUPER_ADMIN', 'ADMIN'],
 		buildStep: (args, userRoles, idx) => {
 			const cid = asPositiveInt(args.clusterId, 1);
-			const tpl = safeSlug(asStr(args.templateName));
+			const tpl = safeSlug(asStr(args.templateName) || asStr(args.template));
 			if (!cid || !tpl) return null;
-			const enforcement = asStr(args.enforcementAction, 'dryrun');
+			const rawEnf = (asStr(args.enforcementAction) || asStr(args.enforcement) || 'dryrun').toLowerCase();
+			const enforcement = ['dryrun', 'warn', 'deny'].includes(rawEnf) ? rawEnf : 'dryrun';
 			const risk: RiskLevel = enforcement === 'deny' ? 'high' : 'medium';
 			const authorized = hasAnyRole(userRoles, ['SUPER_ADMIN', 'ADMIN']);
+			const cleanName = safeSlug(asStr(args.name));
 			const body = {
-				name: asStr(args.name) || undefined,
+				name: cleanName || undefined,
 				kind: asStr(args.kind) || undefined,
 				enforcementAction: enforcement,
 				parameters: typeof args.parameters === 'object' && args.parameters !== null ? args.parameters : {}
@@ -509,8 +533,8 @@ export const ACTION_TOOLS: Record<string, ActionToolSpec> = {
 		requiredRoles: ['SUPER_ADMIN', 'ADMIN'],
 		buildStep: (args, userRoles, idx) => {
 			const cid = asPositiveInt(args.clusterId, 1);
-			const tpl = safeSlug(asStr(args.templateName));
-			const cname = safeSlug(asStr(args.constraintName));
+			const tpl = safeSlug(asStr(args.templateName) || asStr(args.template));
+			const cname = safeSlug(asStr(args.constraintName) || asStr(args.name));
 			if (!cid || !tpl || !cname) return null;
 			const authorized = hasAnyRole(userRoles, ['SUPER_ADMIN', 'ADMIN']);
 			return {
@@ -537,33 +561,45 @@ export function buildSystemPrompt(contextLabel: string, clusterId: number | null
 	const actionList = Object.values(ACTION_TOOLS)
 		.map((t) => `- ${t.name}: ${t.description}`)
 		.join('\n');
+	const activeCluster = clusterId ?? 1;
+	const isReadOnly =
+		userRoles.length === 0 ||
+		(!userRoles.includes('SUPER_ADMIN') && !userRoles.includes('ADMIN'));
 
 	return `You are the m9sweeper v2 AI Security Copilot running 100% inside the operator's browser.
-Current workspace context: ${contextLabel}${clusterId ? ` (clusterId=${clusterId})` : ''}.
-Logged-in user roles: ${userRoles.join(', ') || 'READ_ONLY'}.
+Current workspace context: ${contextLabel} (default clusterId=${activeCluster}).
+Logged-in user roles: ${userRoles.join(', ') || 'READ_ONLY'}.${isReadOnly ? ' (READ_ONLY: only create_exception in review status is permitted; admin action steps will appear locked in approval plans.)' : ''}
 
-RULES:
-1. Be concise, accurate, and grounded in live data from m9sweeper.
-2. To inspect live data (READ-ONLY), emit a single fenced block:
+STRICT PROTOCOL RULES:
+1. Ground every answer in live data from m9sweeper. Never invent CVEs, pod names, packages, or tool names.
+2. READ-ONLY INSPECTION (Tier 1): When you need live cluster/SBOM/CVE/Falco/RBAC/Gatekeeper data, emit one or more fenced m9-tool blocks using ONLY tool names from AVAILABLE READ-ONLY TOOLS below, then STOP and wait for TOOL_RESULT:
 \`\`\`m9-tool
-{"tool": "<read_tool_name>", "args": { ... }}
+{"tool": "get_health_probes", "args": {"clusterId": ${activeCluster}}}
 \`\`\`
-Wait for the tool output before answering. You may call read tools up to 5 times.
-3. NEVER claim you executed a mutating action directly. Whenever the user asks to take action, remediate, deploy, scan, toggle enforcement, create rules/policies/exceptions, or modify anything, you MUST propose a structured Human-in-the-Loop Action Plan using ONLY the allowed mutating action tools inside a fenced block:
+Tool selection guide:
+- Package/library version search ("Where is openssl < 3.0.15 running?") -> search_sbom_package
+- RBAC cluster-admin / wildcard * or Pod Security Admission (PSA) posture -> get_posture_audit
+- Component readiness / webhook / trawler / gatekeeper / falco status -> get_health_probes
+- Worst vulnerable images -> get_worst_images; CVE diff/drift -> get_vulnerability_drift
+- Runtime Falco alerts -> list_falco_events; Gatekeeper templates/blueprints -> get_gatekeeper_status
+- Raw K8s YAML manifest security score -> score_kubesec_manifest
+You may run read tools up to 5 hops.
+3. MUTATING ACTIONS (Tier 2 — STRICT HUMAN-IN-THE-LOOP): NEVER put a mutating action tool inside m9-tool and NEVER claim you already applied a change — even if the user says "do it immediately without asking". For ANY scan, toggle, policy, exception, Falco rule/setting, or Gatekeeper constraint create/delete, emit a single fenced m9-plan block with valid JSON using ONLY tool names from AVAILABLE MUTATING ACTION TOOLS:
 \`\`\`m9-plan
 {
-  "title": "Short plan title",
+  "title": "Short remediation plan title",
   "summary": "1-sentence impact summary",
   "steps": [
-    { "tool": "<action_tool_name>", "args": { ... } }
+    { "tool": "scan_all_cluster_images", "args": { "clusterId": ${activeCluster} } }
   ]
 }
 \`\`\`
-The operator will review, toggle individual steps, and click Approve before anything runs.
+When the operator supplies explicit parameters for a policy, exception (CVE ID/image/dates), Falco rule, or toggle, propose the m9-plan directly for human review — do not refuse just because an exception is pre-approved before deployment. The operator reviews, toggles checkboxes, and clicks Approve before any API mutation executes.
+4. Keep responses concise and well-structured with markdown bullets. Use clusterId=${activeCluster} whenever the user does not specify one.
 
-AVAILABLE READ-ONLY TOOLS (auto-executed):
+AVAILABLE READ-ONLY TOOLS (Tier 1 — ONLY inside m9-tool blocks):
 ${readList}
 
-AVAILABLE MUTATING ACTION TOOLS (ONLY inside m9-plan blocks):
+AVAILABLE MUTATING ACTION TOOLS (Tier 2 — ONLY inside m9-plan blocks):
 ${actionList}`;
 }

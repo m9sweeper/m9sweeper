@@ -114,6 +114,7 @@
 					<button
 						type="button"
 						class="btn btn-ghost btn-xs"
+						data-testid="copilot-refresh-models-btn"
 						disabled={loadingModels}
 						onclick={refreshModels}
 					>
@@ -198,6 +199,7 @@
 				<input
 					type="checkbox"
 					class="checkbox checkbox-xs checkbox-primary"
+					data-testid="copilot-remember-keys"
 					checked={copilot.config.rememberKeys}
 					onchange={(e) => copilot.updateConfig({ rememberKeys: (e.currentTarget as HTMLInputElement).checked })}
 				/>
@@ -206,7 +208,10 @@
 		</div>
 
 		{#if testResult}
-			<div class="p-2.5 rounded-lg text-[11px] font-mono {testResult.startsWith('Error') ? 'bg-error/10 text-error' : 'bg-success/10 text-success'}">
+			<div
+				class="p-2.5 rounded-lg text-[11px] font-mono {testResult.startsWith('Error') ? 'bg-error/10 text-error' : 'bg-success/10 text-success'}"
+				data-testid="copilot-test-result"
+			>
 				{testResult}
 			</div>
 		{/if}
@@ -215,6 +220,7 @@
 			<button
 				type="button"
 				class="btn btn-outline btn-xs"
+				data-testid="copilot-test-connection-btn"
 				disabled={testing}
 				onclick={testConnection}
 			>

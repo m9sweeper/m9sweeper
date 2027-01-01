@@ -7,7 +7,10 @@ export default defineConfig({
 	use: {
 		baseURL: process.env.M9_BASE_URL ?? 'http://127.0.0.1:3000',
 		trace: 'on-first-retry',
-		screenshot: 'only-on-failure'
+		screenshot: 'only-on-failure',
+		...(process.env.PLAYWRIGHT_EXECUTABLE_PATH
+			? { launchOptions: { executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH } }
+			: {})
 	},
 	reporter: [['list'], ['html', { open: 'never' }]]
 });

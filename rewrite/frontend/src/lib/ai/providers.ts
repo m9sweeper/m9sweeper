@@ -128,6 +128,7 @@ interface WebLlmEngineLike {
 				messages: ChatMessage[];
 				stream: boolean;
 				temperature: number;
+				max_tokens?: number;
 			}) => Promise<AsyncIterable<{ choices?: Array<{ delta?: { content?: string } }> }>>;
 		};
 	};
@@ -211,6 +212,15 @@ async function readSseStream(
 				onData(data);
 			}
 		}
+		// Flush any final SSE data line that arrived without a trailing newline
+		buffer += decoder.decode();
+		for (const rawLine of buffer.split(/\r?\n/)) {
+			const line = rawLine.trim();
+			if (!line.startsWith('data:')) continue;
+			const data = line.slice(5).trim();
+			if (!data || data === '[DONE]') continue;
+			onData(data);
+		}
 	} finally {
 		reader.releaseLock();
 	}
@@ -238,6 +248,7 @@ export function buildProviderRequest(
 					model: cfg.model || 'openrouter/free',
 					messages,
 					temperature: cfg.temperature,
+					max_tokens: 2048,
 					stream: true
 				})
 			}
@@ -260,6 +271,7 @@ export function buildProviderRequest(
 					model: cfg.model || 'gpt-4.1-mini',
 					messages,
 					temperature: cfg.temperature,
+					max_tokens: 2048,
 					stream: true
 				})
 			}
@@ -277,6 +289,8 @@ export function buildProviderRequest(
 					model: cfg.model || 'qwen3.5:4b',
 					messages,
 					temperature: cfg.temperature,
+					max_tokens: 2048,
+					reasoning_effort: 'none',
 					stream: true
 				})
 			}
@@ -306,7 +320,7 @@ export function buildProviderRequest(
 				body: JSON.stringify({
 					...(systemMsg ? { system_instruction: { parts: [{ text: systemMsg }] } } : {}),
 					contents,
-					generationConfig: { temperature: cfg.temperature }
+					generationConfig: { temperature: cfg.temperature, maxOutputTokens: 2048 }
 				})
 			}
 		};
@@ -345,6 +359,22 @@ export function buildProviderRequest(
 	throw new Error(`Unsupported HTTP provider: ${cfg.provider}`);
 }
 
+export function extractSseThinking(provider: AiProviderId, jsonPayload: string): string {
+	try {
+		const parsed = JSON.parse(jsonPayload) as Record<string, any>;
+		if (provider === 'anthropic') {
+			if (parsed.type === 'content_block_delta' && parsed.delta?.type === 'thinking_delta') {
+				return parsed.delta?.thinking ?? '';
+			}
+			return '';
+		}
+		const delta = parsed.choices?.[0]?.delta;
+		return delta?.reasoning ?? delta?.reasoning_content ?? '';
+	} catch {
+		return '';
+	}
+}
+
 export function extractSseDelta(provider: AiProviderId, jsonPayload: string): string {
 	try {
 		const parsed = JSON.parse(jsonPayload) as Record<string, any>;
@@ -374,7 +404,8 @@ export async function streamChatCompletion(
 		const stream = await engine.chat.completions.create({
 			messages,
 			stream: true,
-			temperature: cfg.temperature
+			temperature: cfg.temperature,
+			max_tokens: 2048
 		});
 		let full = '';
 		for await (const chunk of stream) {
@@ -391,21 +422,34 @@ export async function streamChatCompletion(
 	}
 
 	const { url, init } = buildProviderRequest(cfg, messages);
-	let resp: Response;
-	try {
-		resp = await fetch(url, { ...init, signal: callbacks.signal });
-	} catch (err) {
-		if (cfg.provider === 'ollama') {
-			throw new Error(
-				`Could not reach Ollama at ${cfg.baseUrl}. Ensure Ollama is running and started with OLLAMA_ORIGINS="*" for browser CORS access.`
-			);
+	let resp: Response | undefined;
+	const maxAttempts = cfg.provider === 'ollama' ? 2 : 1;
+	for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+		try {
+			resp = await fetch(url, { ...init, signal: callbacks.signal });
+		} catch (err) {
+			if (callbacks.signal?.aborted) throw err;
+			if (cfg.provider === 'ollama' && attempt < maxAttempts) {
+				await new Promise((r) => setTimeout(r, 1500));
+				continue;
+			}
+			if (cfg.provider === 'ollama') {
+				throw new Error(
+					`Could not reach Ollama at ${cfg.baseUrl}. Ensure Ollama is running and started with OLLAMA_ORIGINS="*" for browser CORS access.`
+				);
+			}
+			throw err;
 		}
-		throw err;
+		if (!resp.ok && cfg.provider === 'ollama' && resp.status >= 500 && attempt < maxAttempts) {
+			await new Promise((r) => setTimeout(r, 1500));
+			continue;
+		}
+		break;
 	}
 
-	if (!resp.ok) {
-		const errText = await resp.text().catch(() => '');
-		throw new Error(`${PROVIDER_CATALOG[cfg.provider].shortLabel} HTTP ${resp.status}: ${errText.slice(0, 220)}`);
+	if (!resp || !resp.ok) {
+		const errText = resp ? await resp.text().catch(() => '') : '';
+		throw new Error(`${PROVIDER_CATALOG[cfg.provider].shortLabel} HTTP ${resp?.status ?? 0}: ${errText.slice(0, 220)}`);
 	}
 
 	let full = '';
@@ -416,6 +460,11 @@ export async function streamChatCompletion(
 			if (delta) {
 				full += delta;
 				callbacks.onToken(delta);
+				return;
+			}
+			const thinking = extractSseThinking(cfg.provider, payload);
+			if (thinking) {
+				callbacks.onThinking?.(thinking);
 			}
 		},
 		callbacks.signal
@@ -432,7 +481,11 @@ export async function fetchOpenRouterFreeModels(): Promise<Array<{ id: string; l
 		data?: Array<{ id: string; name?: string; pricing?: { prompt?: string; completion?: string } }>;
 	};
 	const free = (data.data ?? [])
-		.filter((m) => m.id.endsWith(':free') || (m.pricing?.prompt === '0' && m.pricing?.completion === '0'))
+		.filter(
+			(m) =>
+				m.id !== 'openrouter/free' &&
+				(m.id.endsWith(':free') || (m.pricing?.prompt === '0' && m.pricing?.completion === '0'))
+		)
 		.slice(0, 40)
 		.map((m) => ({ id: m.id, label: m.name ? `${m.name} (${m.id})` : m.id }));
 	return [{ id: 'openrouter/free', label: 'openrouter/free (Auto Free Router)' }, ...free];

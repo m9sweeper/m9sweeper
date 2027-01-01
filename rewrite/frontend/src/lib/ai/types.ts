@@ -25,6 +25,7 @@ export interface ProviderConfig {
 
 export interface StreamCallbacks {
 	onToken: (delta: string) => void;
+	onThinking?: (delta: string) => void;
 	onProgress?: (text: string, progress?: number) => void;
 	signal?: AbortSignal;
 }

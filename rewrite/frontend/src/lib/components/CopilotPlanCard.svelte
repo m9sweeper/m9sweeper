@@ -116,6 +116,7 @@
 			<button
 				type="button"
 				class="btn btn-error btn-outline btn-xs"
+				data-testid="copilot-abort-plan-btn"
 				onclick={() => copilot.abortPlan()}
 			>
 				Abort Remaining Steps

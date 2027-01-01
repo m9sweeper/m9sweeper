@@ -96,6 +96,7 @@
 							type="button"
 							class="btn btn-ghost btn-xs"
 							title="Clear conversation"
+							data-testid="copilot-clear-btn"
 							onclick={() => copilot.clearConversation()}
 						>
 							Clear
@@ -157,10 +158,11 @@
 					</div>
 					<div class="space-y-1.5">
 						<div class="text-[10px] font-bold uppercase tracking-wider opacity-55">Quick Prompts</div>
-						{#each quickPrompts as qp}
+						{#each quickPrompts as qp, idx}
 							<button
 								type="button"
 								class="w-full text-left text-xs p-2.5 rounded-lg border border-base-300/80 bg-base-200/40 hover:bg-primary/5 hover:border-primary/40 transition-colors"
+								data-testid={`copilot-quick-prompt-${idx}`}
 								onclick={() => copilot.sendPrompt(qp)}
 							>
 								{qp}
@@ -198,7 +200,7 @@
 						{/if}
 
 						{#if turn.error}
-							<div class="alert alert-error text-xs py-2.5 px-3">
+							<div class="alert alert-error text-xs py-2.5 px-3" data-testid="copilot-error-alert">
 								<span>{turn.error}</span>
 							</div>
 						{:else if turn.content}
@@ -231,7 +233,12 @@
 					onkeydown={handleKeydown}
 				></textarea>
 				{#if copilot.busy}
-					<button type="button" class="btn btn-error btn-sm" onclick={() => copilot.abortCurrent()}>
+					<button
+						type="button"
+						class="btn btn-error btn-sm"
+						data-testid="copilot-stop-btn"
+						onclick={() => copilot.abortCurrent()}
+					>
 						Stop
 					</button>
 				{:else}
