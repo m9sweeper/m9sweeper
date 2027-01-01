@@ -1,0 +1,402 @@
+name: Release m9sweeper v2
+
+# Triggered ONLY on semver tags (v2.0.0 or 2.0.0) or manual workflow_dispatch.
+# Builds native multi-arch FROM scratch images (linux/amd64 + linux/arm64 without slow QEMU Rust compiles),
+# enforces Trivy 0-CVE gate on both architectures, generates CycloneDX SBOMs + SLSA attestations,
+# publishes unified Helm chart to gh-pages (ArtifactHub) + GHCR OCI, certifies across K8s 1.31-1.38,
+# and creates the GitHub Release.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+      - '[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to release (e.g. v2.0.0-rc.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '2'
+  TRIVY_IMAGE_DIGEST: 'aquasec/trivy@sha256:6822e08e43ef565c96141d2839096d1e591edec14f1a962b5116014d8af1e676'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Resolve & Validate SemVer Metadata
+  # ---------------------------------------------------------------------------
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - id: meta
+        run: |
+          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${RAW_TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid semver tag: $RAW_TAG" >&2
+            exit 1
+          fi
+          IS_PRE="false"
+          if [[ "$VERSION" == *"-"* ]]; then
+            IS_PRE="true"
+          fi
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # 2. Native Multi-Arch Static Musl Build + Trivy 0-CVE Gate + SBOM (amd64 + arm64)
+  # ---------------------------------------------------------------------------
+  build-arch:
+    name: Build & Scan (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    needs: prepare
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            rust_target: x86_64-unknown-linux-musl
+            platform: linux/amd64
+            linker_pkg: musl-tools
+            linker_bin: musl-gcc
+            linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+          - arch: arm64
+            rust_target: aarch64-unknown-linux-musl
+            platform: linux/arm64
+            linker_pkg: gcc-aarch64-linux-gnu
+            linker_bin: aarch64-linux-gnu-gcc
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build embedded Markdown docs & Svelte 5 SPA
+        run: |
+          node docs/build.mjs --check && node docs/build.mjs
+          npm --prefix frontend ci --no-audit --no-fund && npm --prefix frontend run build
+
+      - name: Install pinned Rust toolchain & cross-compilation target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install cross-linker & Trivy
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq "${{ matrix.linker_pkg }}"
+          curl -fsSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.arch }}
+
+      - name: Compile static musl m9-dash & m9-trawler (${{ matrix.rust_target }})
+        run: |
+          export "${{ matrix.linker_env }}=${{ matrix.linker_bin }}"
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --release --target "${{ matrix.rust_target }}" -p m9-dash -p m9-trawler
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Package FROM scratch images, enforce Trivy 0-CVE gate, generate SBOMs & push by digest
+        run: |
+          BUILD_CTX="/tmp/m9-rel-${{ matrix.arch }}"
+          rm -rf "$BUILD_CTX"
+          mkdir -p "$BUILD_CTX/tmp/trivy-cache" /tmp/rel-out/digests /tmp/rel-out/sboms
+          chmod 1777 "$BUILD_CTX/tmp" "$BUILD_CTX/tmp/trivy-cache"
+          cp "target/${{ matrix.rust_target }}/release/m9-dash" "$BUILD_CTX/m9-dash"
+          cp "target/${{ matrix.rust_target }}/release/m9-trawler" "$BUILD_CTX/m9-trawler"
+          TRIVY_CID=$(docker create --platform "${{ matrix.platform }}" "$TRIVY_IMAGE_DIGEST")
+          docker cp "${TRIVY_CID}:/usr/local/bin/trivy" "$BUILD_CTX/trivy"
+          docker rm -f "$TRIVY_CID" >/dev/null
+          cp /etc/ssl/certs/ca-certificates.crt "$BUILD_CTX/ca-certificates.crt"
+          chmod 0555 "$BUILD_CTX/m9-dash" "$BUILD_CTX/m9-trawler" "$BUILD_CTX/trivy"
+
+          cat > "$BUILD_CTX/Dockerfile.dash" <<'EOF'
+          FROM scratch
+          LABEL org.opencontainers.image.title="m9sweeper-dash" \
+                org.opencontainers.image.source="https://github.com/m9sweeper/m9sweeper" \
+                org.opencontainers.image.licenses="Apache-2.0"
+          COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+          COPY --chown=10050:10050 tmp /tmp
+          COPY m9-dash /m9-dash
+          USER 10050:10050
+          EXPOSE 3000 8443
+          HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/m9-dash", "healthcheck"]
+          ENTRYPOINT ["/m9-dash"]
+          CMD ["serve"]
+          EOF
+
+          cat > "$BUILD_CTX/Dockerfile.trawler" <<'EOF'
+          FROM scratch
+          LABEL org.opencontainers.image.title="m9sweeper-trawler" \
+                org.opencontainers.image.source="https://github.com/m9sweeper/m9sweeper" \
+                org.opencontainers.image.licenses="Apache-2.0"
+          COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+          COPY --chown=10050:10050 tmp /tmp
+          COPY trivy /usr/local/bin/trivy
+          COPY m9-trawler /usr/local/bin/m9-trawler
+          ENV TRIVY_CACHE_DIR=/tmp/trivy-cache HOME=/tmp/trivy-cache TMPDIR=/tmp/trivy-cache
+          USER 10050:10050
+          HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/m9-trawler", "healthcheck"]
+          ENTRYPOINT ["/usr/local/bin/m9-trawler"]
+          CMD ["listen"]
+          EOF
+
+          for img in dash trawler; do
+            TAR="/tmp/rel-out/${img}-${{ matrix.arch }}.tar"
+            docker buildx build --platform "${{ matrix.platform }}" \
+              -f "$BUILD_CTX/Dockerfile.${img}" \
+              --output "type=docker,dest=${TAR}" \
+              "$BUILD_CTX"
+            trivy image --quiet --exit-code 1 --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --input "$TAR"
+            trivy image --quiet --format cyclonedx --output "/tmp/rel-out/sboms/${img}-${{ matrix.arch }}.cdx.json" --input "$TAR"
+            rm -f "$TAR"
+            docker buildx build --platform "${{ matrix.platform }}" \
+              -f "$BUILD_CTX/Dockerfile.${img}" \
+              --metadata-file "/tmp/meta-${img}.json" \
+              --output "type=image,name=ghcr.io/m9sweeper/${img},push-by-digest=true,name-canonical=true,push=true" \
+              "$BUILD_CTX"
+            DIGEST=$(jq -r '."containerimage.digest"' "/tmp/meta-${img}.json")
+            echo "$DIGEST" > "/tmp/rel-out/digests/${img}-${{ matrix.arch }}.digest"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-arch-${{ matrix.arch }}
+          path: /tmp/rel-out/
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # 3. Merge Multi-Arch Manifest Lists + SLSA Build Provenance Attestation
+  # ---------------------------------------------------------------------------
+  publish-manifests:
+    name: Publish Multi-Arch Manifests & SLSA Attestations
+    runs-on: ubuntu-latest
+    needs: [prepare, build-arch]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      dash_digest: ${{ steps.merge.outputs.dash_digest }}
+      trawler_digest: ${{ steps.merge.outputs.trawler_digest }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-arch-*
+          merge-multiple: true
+          path: /tmp/rel-in
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create & push multi-arch manifest lists
+        id: merge
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          IS_PRE="${{ needs.prepare.outputs.is_prerelease }}"
+          for img in dash trawler; do
+            D_AMD=$(cat "/tmp/rel-in/digests/${img}-amd64.digest")
+            D_ARM=$(cat "/tmp/rel-in/digests/${img}-arm64.digest")
+            TAGS=(-t "ghcr.io/m9sweeper/${img}:${VER}")
+            if [[ "$IS_PRE" == "false" ]]; then
+              TAGS+=(-t "ghcr.io/m9sweeper/${img}:latest")
+            fi
+            docker buildx imagetools create "${TAGS[@]}" \
+              "ghcr.io/m9sweeper/${img}@${D_AMD}" \
+              "ghcr.io/m9sweeper/${img}@${D_ARM}"
+            MERGED_DIGEST=$(docker buildx imagetools inspect "ghcr.io/m9sweeper/${img}:${VER}" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            echo "${img}_digest=${MERGED_DIGEST}" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Attest SLSA Build Provenance (dash)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/m9sweeper/dash
+          subject-digest: ${{ steps.merge.outputs.dash_digest }}
+          push-to-registry: true
+
+      - name: Attest SLSA Build Provenance (trawler)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/m9sweeper/trawler
+          subject-digest: ${{ steps.merge.outputs.trawler_digest }}
+          push-to-registry: true
+
+  # ---------------------------------------------------------------------------
+  # 4. Package Unified Helm Chart -> gh-pages (ArtifactHub) + GHCR OCI
+  # ---------------------------------------------------------------------------
+  publish-helm:
+    name: Publish Unified Helm Chart (gh-pages + GHCR OCI)
+    runs-on: ubuntu-latest
+    needs: [prepare, publish-manifests]
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          path: src
+
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: gh-pages
+          fetch-depth: 1
+
+      - name: Install Helm
+        run: curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+      - name: Stamp version, lint, package, and publish Helm chart
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          sed -i -E "s|^version: .*|version: ${VER}|" src/charts/m9sweeper/Chart.yaml
+          sed -i -E "s|^appVersion: .*|appVersion: \"${VER}\"|" src/charts/m9sweeper/Chart.yaml
+          sed -i -E "s|^([[:space:]]*tag: ).*|\\1\"${VER}\"|" src/charts/m9sweeper/values.yaml
+
+          helm lint --strict src/charts/m9sweeper
+          mkdir -p /tmp/helm-out
+          helm package src/charts/m9sweeper --destination /tmp/helm-out
+          cp "/tmp/helm-out/m9sweeper-${VER}.tgz" gh-pages/
+
+          cd gh-pages
+          helm repo index --url https://m9sweeper.github.io/m9sweeper --merge index.yaml .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.yaml "m9sweeper-${VER}.tgz"
+          git commit -m "helm: release m9sweeper chart v${VER}"
+          git push origin gh-pages
+
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "/tmp/helm-out/m9sweeper-${VER}.tgz" oci://ghcr.io/m9sweeper/charts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helm-chart-package
+          path: /tmp/helm-out/*.tgz
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # 5. Post-Release 8-Version Kubernetes Certification Matrix (1.31–1.38)
+  # ---------------------------------------------------------------------------
+  certify-k8s-matrix:
+    name: Certify Release on K8s v${{ matrix.k8s }}
+    runs-on: ubuntu-latest
+    needs: [prepare, publish-helm]
+    strategy:
+      fail-fast: false
+      matrix:
+        k8s: ['1.31', '1.32', '1.33', '1.34', '1.35', '1.36', '1.37', '1.38']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: tests/e2e/package-lock.json
+
+      - name: Install k3d, Helm, and kubectl
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | bash
+          curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          KUBECTL_VER=$(curl -fsSL https://dl.k8s.io/release/stable.txt)
+          curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/amd64/kubectl" -o /tmp/kubectl
+          sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+
+      - name: Pull published release images and tag as local for k3d harness
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          docker pull "ghcr.io/m9sweeper/dash:${VER}"
+          docker pull "ghcr.io/m9sweeper/trawler:${VER}"
+          docker tag "ghcr.io/m9sweeper/dash:${VER}" ghcr.io/m9sweeper/dash:local
+          docker tag "ghcr.io/m9sweeper/trawler:${VER}" ghcr.io/m9sweeper/trawler:local
+
+      - name: Install Chromium-only Playwright browser
+        working-directory: tests/e2e
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Certify live K8s v${{ matrix.k8s }}
+        env:
+          USE_PREBUILT_IMAGES: '1'
+          VERSIONS: ${{ matrix.k8s }}
+          HELM_VALUES_FILE: charts/m9sweeper/values-ci.yaml
+          PLAYWRIGHT_WORKERS: '1'
+        run: bash scripts/run-k3s-e2e-matrix.sh
+
+  # ---------------------------------------------------------------------------
+  # 6. Create GitHub Release with Helm Package, SBOMs, and SHA256 Checksums
+  # ---------------------------------------------------------------------------
+  github-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: [prepare, publish-helm, certify-k8s-matrix]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: helm-chart-package
+          path: /tmp/gh-release
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-arch-*
+          merge-multiple: true
+          path: /tmp/gh-release-arch
+
+      - name: Prepare release assets & SHA256SUMS
+        run: |
+          cp /tmp/gh-release-arch/sboms/*.cdx.json /tmp/gh-release/
+          cd /tmp/gh-release
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          FLAGS=(--generate-notes --title "m9sweeper ${{ needs.prepare.outputs.tag }}")
+          if [[ "${{ needs.prepare.outputs.is_prerelease }}" == "true" ]]; then
+            FLAGS+=(--prerelease)
+          fi
+          gh release create "${{ needs.prepare.outputs.tag }}" /tmp/gh-release/* "${FLAGS[@]}"

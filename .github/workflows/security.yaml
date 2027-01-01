@@ -1,0 +1,74 @@
+name: Daily Security & Supply-Chain Scan
+
+# Continuous zero-CVE monitoring across Rust Cargo.lock, frontend/e2e npm lockfiles,
+# Dockerfiles, Helm charts, and published GHCR container images, uploading SARIF 2.1.0
+# directly to the GitHub Security tab.
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  supply-chain-scan:
+    name: Cargo Audit / Deny + Trivy FS, Config & Published Images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cargo Deny (licenses, banned crates, advisories)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: check
+
+      - name: RustSec Advisory Audit (cargo-audit)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Trivy
+        run: curl -fsSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+
+      - name: Scan repository lockfiles, secrets, Dockerfiles & Helm charts (SARIF)
+        run: |
+          trivy fs --quiet --scanners vuln,secret --format sarif --output trivy-fs.sarif .
+          trivy config --quiet --exit-code 1 --severity MEDIUM,HIGH,CRITICAL --config-data trivy-config-data docker
+          trivy config --quiet --exit-code 1 --severity MEDIUM,HIGH,CRITICAL --config-data trivy-config-data charts/m9sweeper
+          trivy fs --quiet --exit-code 1 --scanners vuln,secret --severity HIGH,CRITICAL .
+
+      - name: Upload filesystem SARIF to GitHub Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Scan published GHCR images (if available)
+        run: |
+          for img in dash trawler; do
+            REF="ghcr.io/m9sweeper/${img}:main"
+            if docker manifest inspect "$REF" >/dev/null 2>&1; then
+              trivy image --quiet --format sarif --output "trivy-${img}.sarif" "$REF"
+              trivy image --quiet --exit-code 1 --severity HIGH,CRITICAL "$REF"
+            else
+              echo "Skipping ${REF} (not yet published to GHCR)"
+            fi
+          done
+
+      - name: Upload dash image SARIF
+        if: always() && hashFiles('trivy-dash.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-dash.sarif
+          category: trivy-image-dash
+
+      - name: Upload trawler image SARIF
+        if: always() && hashFiles('trivy-trawler.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-trawler.sarif
+          category: trivy-image-trawler
