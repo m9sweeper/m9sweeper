@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Ultra-lean multi-stage build for m9-dash (~7 MB total on FROM scratch, 0 OS packages, 0 CVEs)
 
-# Stage 1: Build Pure Svelte 5 + DaisyUI v5 SPA & embedded /docs (pre-compressed .br + .gz)
+# Stage 1: Build Pure Svelte 5 + DaisyUI v5 SPA & zero-dependency Markdown /docs (pre-compressed .br + .gz)
 FROM node:24-alpine AS ui-builder
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json* ./
@@ -9,11 +9,9 @@ RUN npm ci --no-audit --no-fund
 COPY frontend ./
 RUN npm run check && npm run build
 
-WORKDIR /src/docs
-COPY docs/package.json docs/package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
-COPY docs ./
-RUN npm run check && npm run build
+WORKDIR /src
+COPY docs ./docs
+RUN node docs/build.mjs --check && node docs/build.mjs
 
 # Stage 2: Build 100% static Rust musl m9-dash binary (zero OpenSSL, embeds frontend/dist + docs/dist)
 FROM rust:1.100-alpine AS rust-builder

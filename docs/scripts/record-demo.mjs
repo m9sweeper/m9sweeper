@@ -3,13 +3,14 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-const require = createRequire('/mnt/c/Users/jacob/projects/m9sweeper/rewrite/tests/e2e/package.json');
+const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
+const require = createRequire(path.join(REPO_ROOT, 'tests/e2e/package.json'));
 const { chromium } = require('@playwright/test');
 
 const BASE_URL = process.env.M9_BASE_URL ?? 'http://127.0.0.1:3000';
 const FFMPEG = process.env.FFMPEG_BIN ?? 'ffmpeg';
-const ASSETS_DIR = '/mnt/c/Users/jacob/projects/m9sweeper/rewrite/docs/assets';
-const SCREENSHOTS_DIR = '/mnt/c/Users/jacob/projects/m9sweeper/rewrite/docs/static/images/generated';
+const ASSETS_DIR = path.join(REPO_ROOT, 'docs/assets');
+const SCREENSHOTS_DIR = path.join(REPO_ROOT, 'docs/static/images/generated');
 const VIDEO_DIR = '/tmp/m9-demo-video';
 
 async function pause(ms) {

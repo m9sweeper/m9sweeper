@@ -98,6 +98,9 @@ pub async fn serve_frontend(headers: HeaderMap, uri: Uri) -> Response {
 }
 
 pub async fn serve_docs(headers: HeaderMap, uri: Uri) -> Response {
+    if uri.path() == "/docs" {
+        return axum::response::Redirect::permanent("/docs/").into_response();
+    }
     let sub = uri.path().strip_prefix("/docs").unwrap_or("");
     serve_embedded(&headers, sub, get_docs_asset, true)
 }

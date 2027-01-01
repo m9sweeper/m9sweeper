@@ -8,14 +8,14 @@ set -euo pipefail
 VERSIONS="${VERSIONS:-1.31,1.32,1.33,1.34,1.35,1.36,1.37,1.38}"
 TIERS="${TIERS:-unit,e2e}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REWRITE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 echo "=== m9sweeper v2 K8s Matrix Runner (versions=${VERSIONS}, tiers=${TIERS}) ==="
 
 if [[ "$TIERS" == *"unit"* ]]; then
   echo ">>> Running Helm strict lint (default & values-ci.yaml)..."
-  helm lint "${REWRITE_ROOT}/charts/m9sweeper" --strict
-  helm lint "${REWRITE_ROOT}/charts/m9sweeper" --strict -f "${REWRITE_ROOT}/charts/m9sweeper/values-ci.yaml"
+  helm lint "${REPO_ROOT}/charts/m9sweeper" --strict
+  helm lint "${REPO_ROOT}/charts/m9sweeper" --strict -f "${REPO_ROOT}/charts/m9sweeper/values-ci.yaml"
 fi
 
 IFS=',' read -ra VER_LIST <<< "$VERSIONS"
@@ -25,7 +25,7 @@ for ver in "${VER_LIST[@]}"; do
 
   if [[ "$TIERS" == *"unit"* ]]; then
     echo "[v${ver}] Running Helm template + kubeconform strict schema validation..."
-    RENDERED=$(helm template m9sweeper "${REWRITE_ROOT}/charts/m9sweeper" \
+    RENDERED=$(helm template m9sweeper "${REPO_ROOT}/charts/m9sweeper" \
       --kube-version "${ver}.0" \
       --set dash.validatingWebhook.enabled=true \
       --set dash.falco.bulkhead=true \
@@ -45,7 +45,7 @@ for ver in "${VER_LIST[@]}"; do
 done
 
 if [[ "$TIERS" == *"integration"* || "$TIERS" == *"e2e"* ]]; then
-  VERSIONS="$VERSIONS" bash "${REWRITE_ROOT}/scripts/run-k3s-e2e-matrix.sh"
+  VERSIONS="$VERSIONS" bash "${REPO_ROOT}/scripts/run-k3s-e2e-matrix.sh"
 fi
 
 echo "=== Matrix run complete! ==="

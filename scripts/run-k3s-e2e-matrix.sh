@@ -2,30 +2,28 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REWRITE_ROOT="${REWRITE_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+REPO_ROOT="${REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 VERSIONS="${VERSIONS:-1.31,1.32,1.33,1.34,1.35,1.36,1.37,1.38}"
 E2E_API_KEY="${E2E_API_KEY:-m9s_k3se2e.supersecretkey1234567890}"
-TARGET_DIR="${CARGO_TARGET_DIR:-${REWRITE_ROOT}/target}"
-HELM_VALUES_FILE="${HELM_VALUES_FILE:-${REWRITE_ROOT}/charts/m9sweeper/values-ci.yaml}"
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+HELM_VALUES_FILE="${HELM_VALUES_FILE:-${REPO_ROOT}/charts/m9sweeper/values-ci.yaml}"
 USE_PREBUILT_IMAGES="${USE_PREBUILT_IMAGES:-0}"
 PRUNE_K3S_IMAGES="${PRUNE_K3S_IMAGES:-0}"
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl start docker >/dev/null 2>&1 || true
 fi
-cd "$REWRITE_ROOT"
+cd "$REPO_ROOT"
 
-if [[ "$(id -u)" -eq 0 && -d "/home/jacob/.cargo" && -z "${CARGO_TARGET_DIR:-}" ]]; then
-  TARGET_DIR="/home/jacob/.m9-target"
+if [[ "$(id -u)" -eq 0 && -n "${BUILD_USER:-}" && -z "${CARGO_TARGET_DIR:-}" && -d "/home/${BUILD_USER}/.cargo" ]]; then
+  TARGET_DIR="/home/${BUILD_USER}/.m9-target"
 fi
 
 if [[ "$USE_PREBUILT_IMAGES" != "1" ]]; then
   echo "=== Step 1: Building static musl release binaries (m9-dash & m9-trawler) ==="
   if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     if [[ "$(id -u)" -eq 0 && -n "${BUILD_USER:-}" ]]; then
-      su - "$BUILD_USER" -c "source \$HOME/.cargo/env && cd '$REWRITE_ROOT' && CARGO_TARGET_DIR='$TARGET_DIR' CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2} cargo build --release --target x86_64-unknown-linux-musl -p m9-dash -p m9-trawler"
-    elif [[ "$(id -u)" -eq 0 && -d "/home/jacob/.cargo" ]]; then
-      su - jacob -c "source \$HOME/.cargo/env && cd '$REWRITE_ROOT' && CARGO_TARGET_DIR='$TARGET_DIR' CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2} cargo build --release --target x86_64-unknown-linux-musl -p m9-dash -p m9-trawler"
+      su - "$BUILD_USER" -c "source \$HOME/.cargo/env && cd '$REPO_ROOT' && CARGO_TARGET_DIR='$TARGET_DIR' CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2} cargo build --release --target x86_64-unknown-linux-musl -p m9-dash -p m9-trawler"
     else
       CARGO_TARGET_DIR="$TARGET_DIR" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
         cargo build --release --target x86_64-unknown-linux-musl -p m9-dash -p m9-trawler
@@ -134,7 +132,7 @@ for ver in "${VER_LIST[@]}"; do
   kubectl create namespace m9sweeper-system
   kubectl label namespace m9sweeper-system pod-security.kubernetes.io/enforce=restricted
 
-  helm upgrade --install m9sweeper "$REWRITE_ROOT/charts/m9sweeper" \
+  helm upgrade --install m9sweeper "$REPO_ROOT/charts/m9sweeper" \
     "${HELM_VALUES_ARGS[@]}" \
     --namespace m9sweeper-system \
     --set global.apiKey="$E2E_API_KEY" \
@@ -331,7 +329,7 @@ for ver in "${VER_LIST[@]}"; do
 
   # 6. Full Playwright Chromium E2E suite (workers=1) against live in-cluster Dash!
   echo "[v${ver}] 6/6 Running full Playwright E2E suite (workers=1) against live K8s ${TAG}..."
-  (cd "$REWRITE_ROOT/tests/e2e" && M9_BASE_URL=http://127.0.0.1:3000 PLAYWRIGHT_WORKERS=1 npx playwright test --workers=1 --reporter=list)
+  (cd "$REPO_ROOT/tests/e2e" && M9_BASE_URL=http://127.0.0.1:3000 PLAYWRIGHT_WORKERS=1 npx playwright test --workers=1 --reporter=list)
 
   cleanup_pf
   echo "[v${ver}] Cleanly uninstalling k3s cluster ${CLUSTER}..."

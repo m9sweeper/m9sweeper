@@ -2,8 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REWRITE_ROOT="${REWRITE_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
-cd "$REWRITE_ROOT"
+REPO_ROOT="${REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+cd "$REPO_ROOT"
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl start docker >/dev/null 2>&1 || true
@@ -17,12 +17,11 @@ export SMTP_HOST="${SMTP_HOST:-127.0.0.1}"
 export SMTP_PORT="${SMTP_PORT:-1025}"
 export SERVER_BASE_URL="${SERVER_BASE_URL:-http://127.0.0.1:3000}"
 export TOKIO_WORKER_THREADS="${TOKIO_WORKER_THREADS:-2}"
-TARGET_DIR="${CARGO_TARGET_DIR:-${REWRITE_ROOT}/target}"
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 
 echo "=== 1. Building m9-dash ==="
-if [[ "$(id -u)" -eq 0 && -d "/home/jacob/.cargo" ]]; then
-  TARGET_DIR="${CARGO_TARGET_DIR:-/home/jacob/.m9-target}"
-  su - jacob -c "source \$HOME/.cargo/env && cd '$REWRITE_ROOT' && CARGO_TARGET_DIR='$TARGET_DIR' CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2} cargo build -p m9-dash"
+if [[ "$(id -u)" -eq 0 && -n "${BUILD_USER:-}" ]]; then
+  su - "$BUILD_USER" -c "source \$HOME/.cargo/env && cd '$REPO_ROOT' && CARGO_TARGET_DIR='$TARGET_DIR' CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2} cargo build -p m9-dash"
 else
   CARGO_TARGET_DIR="$TARGET_DIR" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build -p m9-dash
 fi
@@ -35,8 +34,8 @@ echo "=== 2. Running 49-table database:migrate + demo:seed against live PostgreS
 "$BIN" cli demo:seed
 
 echo "=== 2b. Running live PostgreSQL 19 EXPLAIN index verification (28 hot-path queries) ==="
-if [[ "$(id -u)" -eq 0 && -d "/home/jacob/.cargo" ]]; then
-  su - jacob -c "source \$HOME/.cargo/env && cd '$REWRITE_ROOT' && CARGO_TARGET_DIR='$TARGET_DIR' DATABASE_URL='$DATABASE_URL' cargo test -p m9-dash --test postgres_integration -- --ignored"
+if [[ "$(id -u)" -eq 0 && -n "${BUILD_USER:-}" ]]; then
+  su - "$BUILD_USER" -c "source \$HOME/.cargo/env && cd '$REPO_ROOT' && CARGO_TARGET_DIR='$TARGET_DIR' DATABASE_URL='$DATABASE_URL' cargo test -p m9-dash --test postgres_integration -- --ignored"
 else
   CARGO_TARGET_DIR="$TARGET_DIR" DATABASE_URL="$DATABASE_URL" cargo test -p m9-dash --test postgres_integration -- --ignored
 fi
@@ -67,5 +66,5 @@ if [[ -z "${OLLAMA_URL:-}" && -z "${CI:-}" ]]; then
 fi
 export OLLAMA_MODEL="${OLLAMA_MODEL:-qwen3.5:4b}"
 echo "Detected OLLAMA_URL=${OLLAMA_URL:-none} (model=${OLLAMA_MODEL})"
-cd "$REWRITE_ROOT/tests/e2e"
+cd "$REPO_ROOT/tests/e2e"
 M9_BASE_URL=http://127.0.0.1:3000 PLAYWRIGHT_WORKERS=1 npx playwright test --workers=1 --reporter=list

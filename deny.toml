@@ -1,4 +1,4 @@
-# cargo-deny policy for m9sweeper v2 (/rewrite)
+# cargo-deny policy for m9sweeper v2
 # Enforces minimal dependencies, pure-Rust TLS (no OpenSSL), and clean licenses.
 
 [graph]
