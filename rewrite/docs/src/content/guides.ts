@@ -12,7 +12,7 @@ export const DOC_GUIDES: DocGuide[] = [
 		category: 'Overview',
 		title: 'm9sweeper v2 Overview',
 		summary: 'Zero-bloat Kubernetes security platform in Rust + Pure Svelte 5 + DaisyUI v5 for K8s 1.34–1.38.',
-		body: `m9sweeper v2 unifies Trivy image scanning, native Rustls HTTPS Validating Admission Webhooks (AdmissionReview v1), OPA Gatekeeper v3 (Rego v1), native pure-Rust Kubesec scoring, Falco runtime IDS (with optional bulkhead isolation), kube-bench CIS benchmarks, and trivy-k8s Cluster Pentesting into a single low-memory Rust control plane (m9-dash, ~18.3 MB distroless image) and tri-mode scanner (m9-trawler).
+		body: `m9sweeper v2 unifies Trivy image scanning, native Rustls HTTPS Validating Admission Webhooks (AdmissionReview v1), OPA Gatekeeper v3 (Rego v1), native pure-Rust Kubesec scoring, Falco runtime IDS (with optional bulkhead isolation), kube-bench CIS benchmarks, trivy-k8s Cluster Pentesting, Multi-Cluster Drift & SARIF 2.1.0 reporting, 6-component Live Health Probes, and a 100% in-browser Human-in-the-Loop AI Security Copilot (WebLLM Qwen3.5 4B/9B, OpenRouter Free, Ollama, Gemini, Anthropic, OpenAI) into a single low-memory Rust control plane (m9-dash, ~18.3 MB distroless image) and tri-mode scanner (m9-trawler).
 
 All workloads run under Kubernetes Pod Security Standards "restricted" (runAsNonRoot, readOnlyRootFilesystem, seccompProfile: RuntimeDefault, capabilities drop ALL) with zero runtime npm dependencies and audited pure-Rust cryptography (zero OpenSSL).`
 	},

@@ -10,16 +10,18 @@ A minimal-dependency, high-performance Kubernetes security platform rewritten in
 
 - **Ultra-Lean Supply Chain:**
   - **Backend:** Pure Rust (`unsafe_code = "forbid"`, zero OpenSSL, zero RabbitMQ, zero external Kubesec sidecar, banned-crate enforcement in [`deny.toml`](deny.toml)).
-  - **Frontend & Docs:** Pure Svelte 5 + Vite + Tailwind CSS v4 + DaisyUI v5 with **zero runtime npm dependencies** (`"dependencies": {}`), pre-compressed with Brotli-11 & Gzip-9 (`37 kB` gzip JS) and embedded directly inside `m9-dash`.
-  - **Container Footprint:** `ghcr.io/m9sweeper/dash` is **~17.7 MB** (`gcr.io/distroless/static-debian12:nonroot`, UID `1050`, `readOnlyRootFilesystem: true`).
+  - **Frontend & Docs:** Pure Svelte 5 + Vite + Tailwind CSS v4 + DaisyUI v5 with **zero runtime npm dependencies** (`"dependencies": {}`), pre-compressed with Brotli-11 & Gzip-9 (`73 kB` gzip JS including the 6-provider AI Copilot) and embedded directly inside `m9-dash`.
+  - **Container Footprint:** `ghcr.io/m9sweeper/dash` is **~18.3 MB** (`gcr.io/distroless/static-debian12:nonroot`, UID `1050`, `readOnlyRootFilesystem: true`, native `tokio-rustls` HTTPS).
 - **Full Kubernetes Security Suite:**
-  - **Trivy Image Scanning** (`m9-trawler` tri-mode `listen` / `scan` / `k8s-scan`, PostgreSQL `FOR UPDATE SKIP LOCKED` job queue, persistent DB TTL cache, pure-Rust AWS ECR SigV4 / GCR / AZCR / Basic auth).
-  - **Validating Admission Webhook (`AdmissionReview v1`)** inspecting `containers`, `initContainers`, and `ephemeralContainers`.
-  - **Policies & 5-Tier Exceptions** (including `Override` severity reclassification via `altSeverity`, `READ_ONLY` review workflow, and Automatic Temporary Exceptions).
-  - **OPA Gatekeeper v3.24+ (`templates.gatekeeper.sh/v1`)** with embedded Rego v1 blueprints and zero-dependency `JsonSchemaForm`.
+  - **In-Browser AI Security Copilot (Human-in-the-Loop):** Right-docked, resizable AI analyst and remediation planner running **100% in-browser** (zero backend proxy, settings/keys in `localStorage`) supporting **WebLLM** (`Qwen3.5 4B` & `9B` via WebGPU), **OpenRouter** (`openrouter/free` default + live `:free` discovery), **Ollama**, **Google Gemini**, **Anthropic Claude**, and **OpenAI**. Tier-1 read tools run automatically; Tier-2 mutating actions require explicit **Plan → Approve → Execute** human approval with per-step toggles, RBAC pre-flight, and immutable `audit_logs`.
+  - **Trivy Image Scanning & Scanners CRUD** (`m9-trawler` tri-mode `listen` / `scan` / `k8s-scan`, PostgreSQL `FOR UPDATE SKIP LOCKED` job queue, bulk `Scan All`, persisted CVE tables + CSV export, PSS-`restricted` `/tmp/trivy-cache`, pure-Rust AWS ECR SigV4 / GCR / AZCR / Basic auth).
+  - **Validating Admission Webhook (`AdmissionReview v1` over Native Rustls HTTPS `:443 -> :8443`)** inspecting `containers`, `initContainers`, and `ephemeralContainers`, blocking both unscanned and scanned non-compliant images with HTTP `403` and recording `cluster_events`.
+  - **Policies & 5-Tier Exceptions** (including `Override` severity reclassification via `altSeverity`, `READ_ONLY` review workflow, comments, and Automatic Temporary Exceptions).
+  - **OPA Gatekeeper v3 (`templates.gatekeeper.sh/v1`)** with embedded Rego v1 `targets[].code` blueprints, live cluster status discovery, one-click template deploy, `dryrun`/`warn`/`deny` enforcement actions, and full Template/Constraint CRUD.
   - **Native Pure-Rust Kubesec** scoring in-process (zero external sidecar).
-  - **Falco v0.45+ Runtime Security**, **kube-bench CIS**, **Cluster Pentest (`trivy k8s` + legacy `kube-hunter` compat)**, **8 Reports** (including printable `@media print` Security Audit Report), **24 v1-compatible Prometheus gauges**, **OAuth2/OIDC PKCE**, and **14-field LDAP**.
-  - **Embedded Documentation** at `/docs/` (22 searchable guides) and **OpenAPI 3.1** at `/api/openapi.json` & `/doc/`.
+  - **Project Falco Runtime Security & Bulkhead** (`dash.falco.bulkhead=true` → `M9_SERVER_MODE=falco-only`), scoped `ignore`/`silence` rules, throttled SMTP alerts, related anomaly occurrences, **kube-bench CIS**, **Cluster Pentest (`trivy k8s` + legacy `kube-hunter` compat)**.
+  - **Multi-Cluster Live Drift, SARIF 2.1.0 & 5-Section Printable Security Audit Report**, **6-Component Live Health Probes + One-Click Install Guides**, **24 v1-compatible Prometheus gauges**, **OAuth2/OIDC PKCE**, **14-field LDAP**, and **zero-seqscan verified PostgreSQL 19 indexes** (`0002_query_indexes.sql`).
+  - **Embedded Documentation** at `/docs/` (23 searchable guides) and **OpenAPI 3.1** at `/api/openapi.json` & `/doc/`.
 
 ---
 
@@ -32,7 +34,9 @@ kubectl label namespace m9sweeper-system pod-security.kubernetes.io/enforce=rest
 helm upgrade --install m9sweeper ./charts/m9sweeper \
   --namespace m9sweeper-system \
   --set global.encryptionKey="$(openssl rand -hex 32)" \
+  --set global.apiKey="m9s_trawler.$(openssl rand -hex 16)" \
   --set dash.validatingWebhook.enabled=true \
+  --set dash.falco.bulkhead=true \
   --set trivyK8s.enabled=true
 ```
 
