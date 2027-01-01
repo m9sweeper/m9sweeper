@@ -7,6 +7,8 @@
 **/dist/
 tests/
 scripts/
+trivy.yaml
+trivy-config-data/
 docs/assets/
 specification/
 *.log

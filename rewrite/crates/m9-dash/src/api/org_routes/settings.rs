@@ -1,5 +1,6 @@
 //! Immutable audit log queries/CSV export, site branding & configuration, and safe file upload/download.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Multipart, Path, Query, State},
@@ -10,7 +11,6 @@ use axum::{
 use m9_shared::auth::Authority;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{
@@ -51,7 +51,7 @@ async fn list_audit_logs(
 ) -> AppResult<Json<Vec<Value>>> {
     user.require_any(&[Authority::SuperAdmin])?;
     let limit = q.limit.clamp(1, 200);
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, entity_type, entity_id, event_type, data, user_id, created_at
          FROM audit_logs
          WHERE ($1::TEXT IS NULL OR entity_type = $1)
@@ -87,7 +87,7 @@ async fn list_audit_entity_types(
 ) -> AppResult<Json<Vec<String>>> {
     user.require_any(&[Authority::SuperAdmin])?;
     let rows: Vec<String> =
-        sqlx::query_scalar("SELECT DISTINCT entity_type FROM audit_logs ORDER BY entity_type")
+        crate::db::query_scalar("SELECT DISTINCT entity_type FROM audit_logs ORDER BY entity_type")
             .fetch_all(&state.db)
             .await?;
     Ok(Json(rows))
@@ -99,7 +99,7 @@ async fn download_audit_logs_csv(
     user: AuthUser,
 ) -> AppResult<impl IntoResponse> {
     user.require_any(&[Authority::SuperAdmin])?;
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, entity_type, entity_id, event_type, user_id, created_at
          FROM audit_logs ORDER BY created_at DESC LIMIT 10000",
     )
@@ -126,14 +126,15 @@ async fn download_audit_logs_csv(
 
 /// Publicly readable site title shown on login and sidebar headers.
 async fn get_site_title(State(state): State<AppState>) -> Json<Value> {
-    let title =
-        sqlx::query_scalar::<_, String>("SELECT value FROM app_settings WHERE name = 'SITE_TITLE'")
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "m9sweeper".to_string());
+    let title = crate::db::query_scalar::<_, String>(
+        "SELECT value FROM app_settings WHERE name = 'SITE_TITLE'",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "m9sweeper".to_string());
     Json(json!({ "title": title }))
 }
 
@@ -158,7 +159,7 @@ async fn get_site_settings(
     user: AuthUser,
 ) -> AppResult<Json<Vec<Value>>> {
     user.require_any(&[Authority::SuperAdmin])?;
-    let rows = sqlx::query("SELECT id, name, value FROM app_settings ORDER BY name")
+    let rows = crate::db::query("SELECT id, name, value FROM app_settings ORDER BY name")
         .fetch_all(&state.db)
         .await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -180,7 +181,7 @@ async fn upsert_site_settings(
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin])?;
     for item in &items {
-        sqlx::query(
+        crate::db::query(
             "INSERT INTO app_settings (name, value, updated_at) VALUES ($1, $2, NOW())
              ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
         )

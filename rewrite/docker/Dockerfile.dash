@@ -1,18 +1,19 @@
 # syntax=docker/dockerfile:1.7
-# Ultra-lean multi-stage build for m9-dash (~8 MB total on FROM scratch, 0 OS packages, 0 CVEs)
+# Ultra-lean multi-stage build for m9-dash (~7 MB total on FROM scratch, 0 OS packages, 0 CVEs)
 
 # Stage 1: Build Pure Svelte 5 + DaisyUI v5 SPA & embedded /docs (pre-compressed .br + .gz)
 FROM node:24-alpine AS ui-builder
-WORKDIR /src
-COPY frontend/package.json frontend/package-lock.json* ./frontend/
-RUN cd frontend && npm ci --no-audit --no-fund
-COPY frontend ./frontend
-RUN cd frontend && npm run check && npm run build
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm ci --no-audit --no-fund
+COPY frontend ./
+RUN npm run check && npm run build
 
-COPY docs/package.json docs/package-lock.json* ./docs/
-RUN cd docs && if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
-COPY docs ./docs
-RUN cd docs && npm run check && npm run build
+WORKDIR /src/docs
+COPY docs/package.json docs/package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+COPY docs ./
+RUN npm run check && npm run build
 
 # Stage 2: Build 100% static Rust musl m9-dash binary (zero OpenSSL, embeds frontend/dist + docs/dist)
 FROM rust:1.100-alpine AS rust-builder
@@ -29,7 +30,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     chmod 0555 /usr/local/bin/m9-dash && \
     mkdir -p /rootfs/tmp && chmod 1777 /rootfs/tmp
 
-# Stage 3: Pure scratch runtime (0 OS packages, 0 shell, 0 CVEs, UID 1050, PSS restricted)
+# Stage 3: Pure scratch runtime (0 OS packages, 0 shell, 0 CVEs, UID 10050, PSS restricted)
 FROM scratch
 LABEL org.opencontainers.image.title="m9sweeper-dash" \
       org.opencontainers.image.description="Ultra-lean Rust + Svelte 5 Kubernetes Security Platform control plane" \
@@ -37,10 +38,12 @@ LABEL org.opencontainers.image.title="m9sweeper-dash" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 COPY --from=rust-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=rust-builder --chown=1050:1050 /rootfs/tmp /tmp
+COPY --from=rust-builder --chown=10050:10050 /rootfs/tmp /tmp
 COPY --from=rust-builder --chmod=0555 /usr/local/bin/m9-dash /m9-dash
 
-USER 1050:1050
+USER 10050:10050
 EXPOSE 3000 8443
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/m9-dash", "healthcheck"]
 ENTRYPOINT ["/m9-dash"]
 CMD ["serve"]

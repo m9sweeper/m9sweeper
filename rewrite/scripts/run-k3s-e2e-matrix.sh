@@ -14,13 +14,17 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   su - jacob -c "source \$HOME/.cargo/env && cd $REWRITE_ROOT && CARGO_TARGET_DIR=$TARGET_DIR cargo build --release --target x86_64-unknown-linux-musl -p m9-dash -p m9-trawler"
 fi
 
+TRIVY_IMAGE_DIGEST="aquasec/trivy@sha256:6822e08e43ef565c96141d2839096d1e591edec14f1a962b5116014d8af1e676"
 BUILD_CTX="/tmp/m9-img-ctx"
 rm -rf "$BUILD_CTX"
 mkdir -p "$BUILD_CTX/tmp/trivy-cache"
 chmod 1777 "$BUILD_CTX/tmp" "$BUILD_CTX/tmp/trivy-cache"
 cp "$TARGET_DIR/x86_64-unknown-linux-musl/release/m9-dash" "$BUILD_CTX/m9-dash"
 cp "$TARGET_DIR/x86_64-unknown-linux-musl/release/m9-trawler" "$BUILD_CTX/m9-trawler"
-cp /usr/local/bin/trivy "$BUILD_CTX/trivy"
+# Extract the digest-pinned 0-CVE static Trivy binary used by Dockerfile.trawler
+TRIVY_CID=$(docker create "$TRIVY_IMAGE_DIGEST")
+docker cp "${TRIVY_CID}:/usr/local/bin/trivy" "$BUILD_CTX/trivy"
+docker rm -f "$TRIVY_CID" >/dev/null
 cp /etc/ssl/certs/ca-certificates.crt "$BUILD_CTX/ca-certificates.crt"
 chmod 0555 "$BUILD_CTX/m9-dash" "$BUILD_CTX/m9-trawler" "$BUILD_CTX/trivy"
 
@@ -29,10 +33,11 @@ FROM scratch
 LABEL org.opencontainers.image.title="m9sweeper-dash" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --chown=1050:1050 tmp /tmp
+COPY --chown=10050:10050 tmp /tmp
 COPY m9-dash /m9-dash
-USER 1050:1050
+USER 10050:10050
 EXPOSE 3000 8443
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/m9-dash", "healthcheck"]
 ENTRYPOINT ["/m9-dash"]
 CMD ["serve"]
 EOF
@@ -42,11 +47,12 @@ FROM scratch
 LABEL org.opencontainers.image.title="m9sweeper-trawler" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --chown=1050:1050 tmp /tmp
+COPY --chown=10050:10050 tmp /tmp
 COPY trivy /usr/local/bin/trivy
 COPY m9-trawler /usr/local/bin/m9-trawler
 ENV TRIVY_CACHE_DIR=/tmp/trivy-cache HOME=/tmp/trivy-cache TMPDIR=/tmp/trivy-cache
-USER 1050:1050
+USER 10050:10050
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/m9-trawler", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/m9-trawler"]
 CMD ["listen"]
 EOF
@@ -59,9 +65,8 @@ docker images --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}" | grep -E "RE
 echo "=== Step 2b: Verifying 0-CVE container security gate with Trivy ==="
 trivy image --quiet --exit-code 1 --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL ghcr.io/m9sweeper/dash:local
 echo "PASS: ghcr.io/m9sweeper/dash:local has 0 vulnerabilities across ALL severities!"
-trivy image --quiet --exit-code 1 --pkg-types os --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL ghcr.io/m9sweeper/trawler:local
-trivy image --quiet --exit-code 1 --severity CRITICAL ghcr.io/m9sweeper/trawler:local
-echo "PASS: ghcr.io/m9sweeper/trawler:local has 0 OS vulnerabilities and 0 CRITICAL CVEs!"
+trivy image --quiet --exit-code 1 --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL ghcr.io/m9sweeper/trawler:local
+echo "PASS: ghcr.io/m9sweeper/trawler:local has 0 vulnerabilities across ALL severities!"
 
 # Ensure OPA Gatekeeper Helm repo is available
 helm repo add gatekeeper https://open-policy-agent.github.io/gatekeeper/charts >/dev/null 2>&1 || true
@@ -111,8 +116,12 @@ for ver in "${VER_LIST[@]}"; do
   kubectl -n m9sweeper-system rollout status deployment/m9sweeper-trawler --timeout=120s
   kubectl -n m9sweeper-system get pods -o wide
 
-  # 1. Verify in-cluster K8s API sync (namespaces, pods, RBAC & PSA posture audit)
+  # 1. Verify native FROM scratch healthcheck + in-cluster K8s API sync (namespaces, pods, RBAC & PSA posture audit)
   DASH_POD=$(kubectl -n m9sweeper-system get pod -l app.kubernetes.io/name=m9-dash -o jsonpath='{.items[0].metadata.name}')
+  TRAWLER_POD=$(kubectl -n m9sweeper-system get pod -l app.kubernetes.io/name=m9sweeper-trawler -o jsonpath='{.items[0].metadata.name}')
+  kubectl -n m9sweeper-system exec "$DASH_POD" -- /m9-dash healthcheck
+  kubectl -n m9sweeper-system exec "$TRAWLER_POD" -- /usr/local/bin/m9-trawler healthcheck
+  echo "[v${ver}] Native shell-free HEALTHCHECK passed in both FROM scratch pods!"
   echo "[v${ver}] 1/6 Running live in-cluster cluster:sync (with RBAC/PSA posture audit) + demo:seed..."
   kubectl create clusterrolebinding m9-e2e-risky-admin --clusterrole=cluster-admin --serviceaccount=default:default >/dev/null 2>&1 || true
   kubectl -n m9sweeper-system exec "$DASH_POD" -- /m9-dash cli cluster:sync

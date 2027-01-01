@@ -17,12 +17,11 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use m9_shared::auth::Authority;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{build_auth_cookie, create_session_cookie, upsert_external_user, url_encode};
 use crate::{
     auth::extract_cookie,
-    crypto::generate_opaque_token,
+    crypto::{generate_opaque_token, sha256_bytes},
     error::{AppError, AppResult},
     state::AppState,
 };
@@ -50,7 +49,7 @@ async fn oauth2_start(
     State(state): State<AppState>,
     Path(provider_id): Path<i64>,
 ) -> AppResult<impl IntoResponse> {
-    let encrypted: String = sqlx::query_scalar(
+    let encrypted: String = crate::db::query_scalar(
         "SELECT auth_config_encrypted FROM external_auth_config
          WHERE id = $1 AND is_active = TRUE AND deleted_at IS NULL",
     )
@@ -79,7 +78,7 @@ async fn oauth2_start(
 
     let csrf_state = generate_opaque_token();
     let code_verifier = generate_opaque_token();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+    let challenge = URL_SAFE_NO_PAD.encode(sha256_bytes(code_verifier.as_bytes()));
     let redirect_uri = format!(
         "{}/auth/redirectable-login/oauth2-callback",
         state.config.base_url.trim_end_matches('/')
@@ -179,7 +178,7 @@ async fn finish_oauth2_callback(
     let verifier = st.get("verifier").and_then(Value::as_str).unwrap_or("");
     let redirect_uri = st.get("redirectUri").and_then(Value::as_str).unwrap_or("");
 
-    let Ok(Some(encrypted)) = sqlx::query_scalar::<_, String>(
+    let Ok(Some(encrypted)) = crate::db::query_scalar::<_, String>(
         "SELECT auth_config_encrypted FROM external_auth_config WHERE id = $1 AND is_active = TRUE AND deleted_at IS NULL",
     )
     .bind(provider_id)

@@ -174,6 +174,28 @@ pub async fn run_trivy_k8s_scan() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// Shell-free container readiness check (`m9-trawler healthcheck`) for `FROM scratch` images:
+/// verifies the bundled `trivy` binary is executable and the cache directory is writable.
+pub async fn run_trivy_healthcheck() -> Result<(), String> {
+    let cache_dir = resolve_cache_dir();
+    let probe_path = PathBuf::from(&cache_dir).join(".m9-healthcheck");
+    std::fs::write(&probe_path, b"ok")
+        .map_err(|e| format!("trivy cache dir {cache_dir} is not writable: {e}"))?;
+    let _ = std::fs::remove_file(&probe_path);
+
+    let mut cmd = new_trivy_cmd(&cache_dir, &HashMap::new());
+    cmd.arg("--version");
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("failed to execute trivy --version: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!("trivy --version exited with {}", output.status))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

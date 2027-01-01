@@ -7,6 +7,7 @@
 //! 4. Every block records an `admission_deny` entry in `cluster_events`.
 //! 5. Failure behavior when cluster lookup fails is governed by `ADMISSION_CONTROLLER_DEFAULT_ACTION`.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -14,7 +15,6 @@ use axum::{
 };
 use m9_shared::image_ref::ImageRef;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{config::AdmissionDefaultAction, k8s::extract_pod_container_images, state::AppState};
 
@@ -34,7 +34,7 @@ async fn validate_admission_v1(
         .and_then(Value::as_str)
         .unwrap_or("default");
 
-    let enforced: Result<bool, _> = sqlx::query_scalar(
+    let enforced: Result<bool, _> = crate::db::query_scalar(
         "SELECT is_enforcement_enabled FROM clusters WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(cluster_id)
@@ -72,7 +72,7 @@ async fn validate_admission_v1(
         let Ok(parsed) = ImageRef::parse(&raw_img) else {
             continue;
         };
-        let row = sqlx::query(
+        let row = crate::db::query(
             "SELECT id, last_scanned, critical_issues FROM images
              WHERE cluster_id = $1 AND LOWER(url) = LOWER($2) AND name = $3 AND tag = $4 AND deleted_at IS NULL",
         )
@@ -95,7 +95,7 @@ async fn validate_admission_v1(
             .is_some();
 
         if !is_scanned {
-            if let Ok(img_id) = sqlx::query_scalar::<_, i64>(
+            if let Ok(img_id) = crate::db::query_scalar::<_, i64>(
                 "INSERT INTO images (cluster_id, url, name, tag, scan_queued)
                  VALUES ($1, $2, $3, $4, TRUE)
                  ON CONFLICT (cluster_id, LOWER(url), name, tag) WHERE deleted_at IS NULL
@@ -108,7 +108,7 @@ async fn validate_admission_v1(
             .fetch_one(&state.db)
             .await
             {
-                let _ = sqlx::query(
+                let _ = crate::db::query(
                     "INSERT INTO scan_jobs (cluster_id, image_id, payload, priority)
                      VALUES ($1, $2, $3, 10) ON CONFLICT DO NOTHING",
                 )
@@ -123,7 +123,7 @@ async fn validate_admission_v1(
             let crit: i32 = r.try_get("critical_issues").unwrap_or(0);
             if crit > 0 {
                 // Check if an active global/image-scoped policy exception exempts this image
-                let exempted: bool = sqlx::query_scalar(
+                let exempted: bool = crate::db::query_scalar(
                     "SELECT EXISTS(
                         SELECT 1 FROM exceptions
                         WHERE status = 'active' AND deleted_at IS NULL
@@ -153,7 +153,7 @@ async fn validate_admission_v1(
             "Blocked by m9sweeper: pod in namespace '{namespace}' contains unscanned image(s): {}",
             unscanned.join(", ")
         );
-        let _ = sqlx::query(
+        let _ = crate::db::query(
             "INSERT INTO cluster_events (cluster_id, entity_type, level, type, description) VALUES ($1, 'pod', 'warn', 'admission_deny', $2)",
         )
         .bind(cluster_id)
@@ -168,7 +168,7 @@ async fn validate_admission_v1(
             "Blocked by m9sweeper: pod in namespace '{namespace}' contains non-compliant image(s): {}",
             non_compliant.join(", ")
         );
-        let _ = sqlx::query(
+        let _ = crate::db::query(
             "INSERT INTO cluster_events (cluster_id, entity_type, level, type, description) VALUES ($1, 'pod', 'error', 'admission_deny', $2)",
         )
         .bind(cluster_id)

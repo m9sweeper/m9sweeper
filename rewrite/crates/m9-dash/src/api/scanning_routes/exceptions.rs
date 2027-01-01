@@ -5,6 +5,7 @@
 //! [`create_exception`], but the server strictly forces `status = "review"` so
 //! non-admins can never self-approve active exceptions.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -13,7 +14,6 @@ use axum::{
 use m9_shared::auth::Authority;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{
     auth::{AuthUser, record_audit},
@@ -59,7 +59,7 @@ async fn list_exceptions(
     State(state): State<AppState>,
     _user: AuthUser,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, title, reason, exception_type, status, issue_identifier, image_match, alt_severity,
                 is_temp_exception, start_date, end_date
          FROM exceptions WHERE deleted_at IS NULL ORDER BY id DESC LIMIT 200",
@@ -97,7 +97,7 @@ async fn create_exception(
     } else {
         "review".to_string()
     };
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO exceptions (title, reason, exception_type, status, issue_identifier, image_match, alt_severity, start_date, end_date)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
     )
@@ -132,7 +132,7 @@ async fn update_exception(
     Json(body): Json<ExceptionCreateReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE exceptions
          SET title = $1, reason = $2, exception_type = $3, status = $4, issue_identifier = $5,
              image_match = $6, alt_severity = $7, start_date = $8, end_date = $9, updated_at = NOW()
@@ -169,7 +169,7 @@ async fn delete_exception(
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query("UPDATE exceptions SET deleted_at = NOW() WHERE id = $1")
+    crate::db::query("UPDATE exceptions SET deleted_at = NOW() WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await?;
@@ -191,7 +191,7 @@ async fn list_comments(
     _user: AuthUser,
     Path(exception_id): Path<i64>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, exception_id, user_id, content, created_at
          FROM comments WHERE exception_id = $1 AND deleted_at IS NULL ORDER BY created_at ASC",
     )
@@ -218,7 +218,7 @@ async fn create_comment(
     Json(body): Json<CommentReq>,
 ) -> AppResult<Json<Value>> {
     user.require_human()?;
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO comments (exception_id, user_id, content) VALUES ($1, $2, $3) RETURNING id",
     )
     .bind(body.exception_id)
@@ -236,18 +236,19 @@ async fn delete_comment(
     Path(comment_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_human()?;
-    let owner_id: i64 =
-        sqlx::query_scalar("SELECT user_id FROM comments WHERE id = $1 AND deleted_at IS NULL")
-            .bind(comment_id)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or_else(|| AppError::NotFound("comment not found".into()))?;
+    let owner_id: i64 = crate::db::query_scalar(
+        "SELECT user_id FROM comments WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(comment_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("comment not found".into()))?;
     if !user.is_admin_or_above() && owner_id != user.id {
         return Err(AppError::Forbidden(
             "cannot delete another user's comment".into(),
         ));
     }
-    sqlx::query("UPDATE comments SET deleted_at = NOW() WHERE id = $1")
+    crate::db::query("UPDATE comments SET deleted_at = NOW() WHERE id = $1")
         .bind(comment_id)
         .execute(&state.db)
         .await?;

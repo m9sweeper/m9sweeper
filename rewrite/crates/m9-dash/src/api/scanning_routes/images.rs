@@ -1,6 +1,7 @@
 //! Cluster container image inventory, CVE drill-down/CSV exports, bulk scanning,
 //! and cross-cluster CycloneDX SBOM search & JSON download endpoints.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -11,7 +12,6 @@ use axum::{
 use m9_shared::{auth::Authority, sbom::version_is_less_than};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{
     api::csv::{csv_download_response, escape_csv_field},
@@ -49,7 +49,7 @@ async fn list_cluster_images(
     _user: AuthUser,
     Path(cluster_id): Path<i64>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT i.id, i.url, i.name, i.tag, i.docker_image_id, i.running_in_cluster, i.scan_queued,
                 i.critical_issues, i.major_issues, i.medium_issues, i.low_issues, i.negligible_issues, i.last_scanned,
                 COALESCE(s.component_count, 0) AS sbom_component_count
@@ -90,7 +90,7 @@ async fn add_cluster_image(
     Json(body): Json<ImageCreateReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO images (cluster_id, url, name, tag, scan_queued)
          VALUES ($1, $2, $3, $4, TRUE)
          ON CONFLICT (cluster_id, LOWER(url), name, tag) WHERE deleted_at IS NULL
@@ -103,7 +103,7 @@ async fn add_cluster_image(
     .fetch_one(&state.db)
     .await?;
 
-    let _ = sqlx::query(
+    let _ = crate::db::query(
         "INSERT INTO scan_jobs (cluster_id, image_id, payload, priority) VALUES ($1, $2, $3, 5) ON CONFLICT DO NOTHING",
     )
     .bind(cluster_id)
@@ -122,7 +122,7 @@ async fn delete_cluster_image(
     Path((cluster_id, image_id)): Path<(i64, i64)>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query("UPDATE images SET deleted_at = NOW() WHERE id = $1 AND cluster_id = $2")
+    crate::db::query("UPDATE images SET deleted_at = NOW() WHERE id = $1 AND cluster_id = $2")
         .bind(image_id)
         .bind(cluster_id)
         .execute(&state.db)
@@ -137,7 +137,7 @@ async fn trigger_image_rescan(
     Path((cluster_id, image_id)): Path<(i64, i64)>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let row = sqlx::query(
+    let row = crate::db::query(
         "SELECT url, name, tag FROM images WHERE id = $1 AND cluster_id = $2 AND deleted_at IS NULL",
     )
     .bind(image_id)
@@ -151,11 +151,11 @@ async fn trigger_image_rescan(
         row.try_get::<String, _>("name")?,
         row.try_get::<String, _>("tag")?
     );
-    sqlx::query("UPDATE images SET scan_queued = TRUE WHERE id = $1")
+    crate::db::query("UPDATE images SET scan_queued = TRUE WHERE id = $1")
         .bind(image_id)
         .execute(&state.db)
         .await?;
-    let _ = sqlx::query(
+    let _ = crate::db::query(
         "INSERT INTO scan_jobs (cluster_id, image_id, payload, priority) VALUES ($1, $2, $3, 8) ON CONFLICT DO NOTHING",
     )
     .bind(cluster_id)
@@ -173,7 +173,7 @@ async fn scan_all_cluster_images(
     Path(cluster_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, url, name, tag FROM images WHERE cluster_id = $1 AND deleted_at IS NULL LIMIT 500",
     )
     .bind(cluster_id)
@@ -189,11 +189,11 @@ async fn scan_all_cluster_images(
             r.try_get::<String, _>("name")?,
             r.try_get::<String, _>("tag")?
         );
-        let _ = sqlx::query("UPDATE images SET scan_queued = TRUE WHERE id = $1")
+        let _ = crate::db::query("UPDATE images SET scan_queued = TRUE WHERE id = $1")
             .bind(img_id)
             .execute(&state.db)
             .await;
-        let _ = sqlx::query(
+        let _ = crate::db::query(
             "INSERT INTO scan_jobs (cluster_id, image_id, payload, priority) VALUES ($1, $2, $3, 5) ON CONFLICT DO NOTHING",
         )
         .bind(cluster_id)
@@ -212,7 +212,7 @@ async fn get_image_scan_detail(
     _user: AuthUser,
     Path((cluster_id, image_id)): Path<(i64, i64)>,
 ) -> AppResult<Json<Value>> {
-    let r = sqlx::query(
+    let r = crate::db::query(
         "SELECT i.id, i.url, i.name, i.tag, i.docker_image_id, i.running_in_cluster, i.scan_queued,
                 i.critical_issues, i.major_issues, i.medium_issues, i.low_issues, i.negligible_issues, i.summary, i.last_scanned,
                 COALESCE(s.component_count, 0) AS sbom_component_count,
@@ -227,7 +227,7 @@ async fn get_image_scan_detail(
     .await?
     .ok_or_else(|| AppError::NotFound("image not found".into()))?;
 
-    let scans = sqlx::query(
+    let scans = crate::db::query(
         "SELECT sr.id, sr.scanner_id, COALESCE(sc.name, 'TRIVY') AS scanner_name, sr.policy_id, sr.policy_status,
                 sr.critical_issues, sr.major_issues, sr.medium_issues, sr.low_issues, sr.negligible_issues, sr.finished_at
          FROM image_scan_results sr
@@ -279,18 +279,13 @@ async fn get_image_scan_detail(
 /// Fetches SBOM component rows using either an exact lowercase index match (`idx_sbom_components_name_ver`)
 /// or a case-insensitive substring fallback.
 async fn fetch_sbom_component_rows(
-    db: &sqlx::PgPool,
+    db: &crate::db::PgPool,
     name_filter: &str,
     exact: bool,
     cluster_id: Option<i64>,
     running_only: bool,
-) -> AppResult<Vec<sqlx::postgres::PgRow>> {
-    let where_clause = if exact {
-        "LOWER(c.name) = LOWER($1)"
-    } else {
-        "LOWER(c.name) LIKE $1"
-    };
-    let sql = format!(
+) -> AppResult<Vec<crate::db::postgres::PgRow>> {
+    let sql: &'static str = if exact {
         "SELECT c.name AS pkg_name, c.version, c.purl, c.component_type, c.license,
                 s.spec_version,
                 i.id AS image_id, i.cluster_id, i.url, i.name AS image_name, i.tag, i.running_in_cluster,
@@ -302,14 +297,32 @@ async fn fetch_sbom_component_rows(
          JOIN clusters cl ON cl.id = i.cluster_id AND cl.deleted_at IS NULL
          LEFT JOIN pod_images pi ON pi.image_id = i.id
          LEFT JOIN kubernetes_pods kp ON kp.id = pi.pod_id
-         WHERE {where_clause}
+         WHERE LOWER(c.name) = LOWER($1)
            AND ($2::BIGINT IS NULL OR i.cluster_id = $2)
            AND (NOT $3 OR i.running_in_cluster = TRUE)
          GROUP BY c.id, s.spec_version, i.id, cl.name
          ORDER BY i.running_in_cluster DESC, cl.name, i.name, c.version
          LIMIT 500"
-    );
-    let rows = sqlx::query(&sql)
+    } else {
+        "SELECT c.name AS pkg_name, c.version, c.purl, c.component_type, c.license,
+                s.spec_version,
+                i.id AS image_id, i.cluster_id, i.url, i.name AS image_name, i.tag, i.running_in_cluster,
+                cl.name AS cluster_name,
+                COALESCE(ARRAY_AGG(DISTINCT kp.namespace || '/' || kp.name) FILTER (WHERE kp.id IS NOT NULL), ARRAY[]::TEXT[]) AS pods
+         FROM image_sbom_components c
+         JOIN image_sboms s ON s.id = c.sbom_id
+         JOIN images i ON i.id = c.image_id AND i.deleted_at IS NULL
+         JOIN clusters cl ON cl.id = i.cluster_id AND cl.deleted_at IS NULL
+         LEFT JOIN pod_images pi ON pi.image_id = i.id
+         LEFT JOIN kubernetes_pods kp ON kp.id = pi.pod_id
+         WHERE LOWER(c.name) LIKE $1
+           AND ($2::BIGINT IS NULL OR i.cluster_id = $2)
+           AND (NOT $3 OR i.running_in_cluster = TRUE)
+         GROUP BY c.id, s.spec_version, i.id, cl.name
+         ORDER BY i.running_in_cluster DESC, cl.name, i.name, c.version
+         LIMIT 500"
+    };
+    let rows = crate::db::query(sql)
         .bind(name_filter)
         .bind(cluster_id)
         .bind(running_only)
@@ -403,7 +416,7 @@ async fn get_image_sbom(
     Query(q): Query<SbomDownloadQuery>,
 ) -> AppResult<impl IntoResponse> {
     user.require_human()?;
-    let row = sqlx::query(
+    let row = crate::db::query(
         "SELECT s.format, s.spec_version, s.component_count, s.raw_sbom, s.updated_at,
                 i.url, i.name, i.tag
          FROM image_sboms s
@@ -460,7 +473,7 @@ async fn list_scan_issues(
     _user: AuthUser,
     Path(image_results_id): Path<i64>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, type, severity, is_compliant, is_fixable, package_name, installed_version, fixed_version, description, extra_data
          FROM image_scan_results_issues WHERE image_results_id = $1 ORDER BY id LIMIT 1000",
     )
@@ -491,7 +504,7 @@ async fn download_scan_issues_csv(
     _user: AuthUser,
     Path(image_results_id): Path<i64>,
 ) -> AppResult<impl IntoResponse> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT type, severity, is_compliant, is_fixable, package_name, installed_version, fixed_version
          FROM image_scan_results_issues WHERE image_results_id = $1 ORDER BY id LIMIT 10000",
     )

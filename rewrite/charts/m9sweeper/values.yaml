@@ -54,6 +54,15 @@ dash:
   falco:
     bulkhead: false
     replicas: 1
+  gatekeeper:
+    # Explicit least-privilege list of Gatekeeper Constraint CRD resources managed by m9-dash.
+    # Add custom ConstraintTemplate plural names here if deploying third-party templates.
+    constraintResources:
+      - k8srequiredlabels
+      - k8sallowedrepos
+      - k8sdisallowedtags
+      - k8scontainerlimits
+      - k8spspprivilegedcontainer
 
 trawler:
   replicas: 1

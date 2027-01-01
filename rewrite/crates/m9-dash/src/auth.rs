@@ -6,6 +6,7 @@
 //! 3. `?key=` query string strictly restricted to `POST` legacy webhook ingestion paths
 //! 4. `m9_session` HttpOnly browser session cookie
 
+use crate::db::{PgPool, Row};
 use axum::{
     extract::{FromRequestParts, Query},
     http::{HeaderMap, Method, header, request::Parts},
@@ -13,7 +14,6 @@ use axum::{
 use m9_shared::auth::Authority;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{PgPool, Row};
 
 use crate::{
     crypto::{constant_time_eq_hex, sha256_hex},
@@ -101,7 +101,7 @@ struct KeyQuery {
 }
 
 pub async fn load_user_by_id(pool: &PgPool, user_id: i64) -> AppResult<AuthUser> {
-    let row = sqlx::query(
+    let row = crate::db::query(
         "SELECT id, email, first_name, last_name FROM users WHERE id = $1 AND is_active = TRUE AND deleted_at IS NULL",
     )
     .bind(user_id)
@@ -109,7 +109,7 @@ pub async fn load_user_by_id(pool: &PgPool, user_id: i64) -> AppResult<AuthUser>
     .await?
     .ok_or_else(|| AppError::Unauthorized("user account inactive or not found".into()))?;
 
-    let role_rows = sqlx::query(
+    let role_rows = crate::db::query(
         "SELECT al.type FROM user_authorities ua
          JOIN authority_levels al ON al.id = ua.authority_id
          WHERE ua.user_id = $1 AND ua.active = TRUE",
@@ -137,7 +137,7 @@ async fn authenticate_api_key(pool: &PgPool, raw_key: &str) -> AppResult<AuthUse
     let Some((prefix, _)) = raw_key.split_once('.') else {
         return Err(AppError::Unauthorized("invalid api key format".into()));
     };
-    let row = sqlx::query(
+    let row = crate::db::query(
         "SELECT id, user_id, key_hash FROM api_keys WHERE key_prefix = $1 AND is_active = TRUE AND deleted_at IS NULL",
     )
     .bind(prefix)
@@ -153,7 +153,7 @@ async fn authenticate_api_key(pool: &PgPool, raw_key: &str) -> AppResult<AuthUse
 
     let key_id: i64 = row.try_get("id")?;
     let user_id: i64 = row.try_get("user_id")?;
-    let _ = sqlx::query("UPDATE api_keys SET last_used_at = NOW() WHERE id = $1")
+    let _ = crate::db::query("UPDATE api_keys SET last_used_at = NOW() WHERE id = $1")
         .bind(key_id)
         .execute(pool)
         .await;
@@ -163,7 +163,7 @@ async fn authenticate_api_key(pool: &PgPool, raw_key: &str) -> AppResult<AuthUse
 
 async fn authenticate_session(pool: &PgPool, raw_token: &str) -> AppResult<AuthUser> {
     let hash = sha256_hex(raw_token);
-    let row = sqlx::query(
+    let row = crate::db::query(
         "SELECT user_id FROM sessions WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()",
     )
     .bind(hash)
@@ -238,7 +238,7 @@ pub async fn record_audit(
     user_id: Option<i64>,
     data: Value,
 ) {
-    if let Err(err) = sqlx::query(
+    if let Err(err) = crate::db::query(
         "INSERT INTO audit_logs (entity_type, entity_id, event_type, data, user_id)
          VALUES ($1, $2, $3, $4, $5)",
     )

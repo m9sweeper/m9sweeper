@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sqlx::PgPool;
+use crate::db::PgPool;
 
 use crate::{config::AppConfig, crypto::CryptoService, mailer::Mailer};
 

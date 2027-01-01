@@ -63,11 +63,11 @@ impl fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
-impl From<sqlx::Error> for AppError {
-    fn from(err: sqlx::Error) -> Self {
+impl From<crate::db::Error> for AppError {
+    fn from(err: crate::db::Error) -> Self {
         match err {
-            sqlx::Error::RowNotFound => Self::NotFound("resource not found".to_string()),
-            sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505") => {
+            crate::db::Error::RowNotFound => Self::NotFound("resource not found".to_string()),
+            crate::db::Error::Database(db_err) if db_err.code().as_deref() == Some("23505") => {
                 Self::Conflict("duplicate resource already exists".to_string())
             }
             other => {

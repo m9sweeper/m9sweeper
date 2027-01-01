@@ -1,4 +1,4 @@
-//! Pure-Rust LDAP / Active Directory authentication (`ldap3` over `rustls`)
+//! Pure-Rust LDAP / Active Directory authentication (in-house RFC 4511/4515 client over `rustls`)
 //! with 14-field configuration and strict group-overrides-default authority resolution.
 
 use axum::{
@@ -8,7 +8,6 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
-use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
 use m9_shared::auth::Authority;
 use serde::Deserialize;
 use serde_json::json;
@@ -16,6 +15,7 @@ use serde_json::json;
 use super::{create_session_cookie, upsert_external_user};
 use crate::{
     error::{AppError, AppResult},
+    ldap_client::{LdapClient, ldap_escape},
     state::AppState,
 };
 
@@ -141,7 +141,7 @@ async fn ldap_login(
             "too many failed login attempts; please try again later".into(),
         ));
     }
-    let encrypted: String = sqlx::query_scalar(
+    let encrypted: String = crate::db::query_scalar(
         "SELECT auth_config_encrypted FROM external_auth_config
          WHERE id = $1 AND UPPER(auth_type) = 'LDAP' AND is_active = TRUE AND deleted_at IS NULL",
     )
@@ -154,30 +154,23 @@ async fn ldap_login(
     let cfg: LdapProviderConfig = serde_json::from_str(&cfg_str)
         .map_err(|_| AppError::Internal("corrupted LDAP provider configuration".into()))?;
 
-    let settings = LdapConnSettings::new().set_conn_timeout(std::time::Duration::from_secs(10));
-    let (conn, mut ldap) = LdapConnAsync::with_settings(settings, &cfg.url)
+    let mut ldap = LdapClient::connect(&cfg.url, std::time::Duration::from_secs(10))
         .await
         .map_err(|e| AppError::Unauthorized(format!("LDAP connect failed: {e}")))?;
-    tokio::spawn(async move {
-        let _ = conn.drive().await;
-    });
 
     if !cfg.admin_dn.is_empty() {
         ldap.simple_bind(&cfg.admin_dn, &cfg.admin_password)
             .await
-            .map_err(|e| AppError::Unauthorized(format!("LDAP admin bind failed: {e}")))?
-            .success()
-            .map_err(|_| AppError::Unauthorized("LDAP admin bind rejected".into()))?;
+            .map_err(|e| AppError::Unauthorized(format!("LDAP admin bind failed: {e}")))?;
     }
 
-    let escaped_user = ldap3::ldap_escape(username);
+    let escaped_user = ldap_escape(username);
     let filter = format!("({}={escaped_user})", cfg.username_attribute);
-    let (rs, _res) = ldap
-        .search(
+    let rs = ldap
+        .search_subtree(
             &cfg.user_search_base,
-            Scope::Subtree,
             &filter,
-            vec![
+            &[
                 "dn",
                 "mail",
                 "givenName",
@@ -187,85 +180,65 @@ async fn ldap_login(
             ],
         )
         .await
-        .map_err(|e| AppError::Unauthorized(format!("LDAP search failed: {e}")))?
-        .success()
-        .map_err(|_| AppError::Unauthorized("LDAP user not found".into()))?;
+        .map_err(|e| AppError::Unauthorized(format!("LDAP search failed: {e}")))?;
 
     let entry = rs
         .into_iter()
         .next()
-        .map(SearchEntry::construct)
         .ok_or_else(|| AppError::Unauthorized("invalid LDAP credentials".into()))?;
     let user_dn = entry.dn.clone();
     let email = entry
-        .attrs
-        .get("mail")
-        .and_then(|v| v.first())
-        .cloned()
+        .first_attr("mail")
+        .map(String::from)
         .unwrap_or_else(|| format!("{username}@ldap.local"));
     let first_name = entry
-        .attrs
-        .get("givenName")
-        .and_then(|v| v.first())
-        .cloned()
+        .first_attr("givenName")
+        .map(String::from)
         .unwrap_or_else(|| username.to_string());
-    let last_name = entry
-        .attrs
-        .get("sn")
-        .and_then(|v| v.first())
-        .cloned()
-        .unwrap_or_default();
+    let last_name = entry.first_attr("sn").map(String::from).unwrap_or_default();
 
     // Verify user password via direct bind
-    if ldap
-        .simple_bind(&user_dn, &body.password)
-        .await
-        .ok()
-        .and_then(|r| r.success().ok())
-        .is_none()
-    {
+    if ldap.simple_bind(&user_dn, &body.password).await.is_err() {
         state.login_limiter.record_failure(&limiter_key);
         return Err(AppError::Unauthorized("invalid LDAP credentials".into()));
     }
 
-    // Resolve group memberships
+    // Resolve group memberships (re-bind as admin_dn when configured so locked-down LDAP ACLs allow group reads)
     let mut matched_groups = Vec::new();
     if !cfg.group_search_base.is_empty() {
+        if !cfg.admin_dn.is_empty() {
+            let _ = ldap.simple_bind(&cfg.admin_dn, &cfg.admin_password).await;
+        }
         let member_val = if cfg.group_member_user_attribute.is_empty() {
             user_dn.clone()
         } else {
             entry
-                .attrs
-                .get(&cfg.group_member_user_attribute)
-                .and_then(|v| v.first())
-                .cloned()
+                .first_attr(&cfg.group_member_user_attribute)
+                .map(String::from)
                 .unwrap_or_else(|| user_dn.clone())
         };
         let gfilter = format!(
             "(&(objectClass={})({}={}))",
             cfg.group_class,
             cfg.group_member_attribute,
-            ldap3::ldap_escape(&member_val)
+            ldap_escape(&member_val)
         );
-        if let Ok(search_res) = ldap
-            .search(
+        if let Ok(grs) = ldap
+            .search_subtree(
                 &cfg.group_search_base,
-                Scope::Subtree,
                 &gfilter,
-                vec![&cfg.group_auth_level_attribute],
+                &[&cfg.group_auth_level_attribute],
             )
             .await
-            && let Ok((grs, _)) = search_res.success()
         {
             for g in grs {
-                let se = SearchEntry::construct(g);
-                if let Some(vals) = se.attrs.get(&cfg.group_auth_level_attribute) {
+                if let Some(vals) = g.get_attr(&cfg.group_auth_level_attribute) {
                     matched_groups.extend(vals.iter().cloned());
                 }
             }
         }
     }
-    let _ = ldap.unbind().await;
+    ldap.unbind().await;
 
     let Some(authority) = resolve_ldap_authority(
         &matched_groups,

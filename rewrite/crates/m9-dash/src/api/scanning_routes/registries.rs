@@ -4,6 +4,7 @@
 //! returned on read. Sending `password: "********"` or `None` on update preserves
 //! the existing encrypted credential.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -12,7 +13,6 @@ use axum::{
 use m9_shared::auth::Authority;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{
     auth::{AuthUser, record_audit},
@@ -48,10 +48,11 @@ fn default_none() -> String {
 
 /// Lists all active cluster tags.
 async fn list_tags(State(state): State<AppState>, _user: AuthUser) -> AppResult<Json<Vec<Value>>> {
-    let rows =
-        sqlx::query("SELECT id, name, cluster_id FROM tags WHERE deleted_at IS NULL ORDER BY name")
-            .fetch_all(&state.db)
-            .await?;
+    let rows = crate::db::query(
+        "SELECT id, name, cluster_id FROM tags WHERE deleted_at IS NULL ORDER BY name",
+    )
+    .fetch_all(&state.db)
+    .await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         out.push(json!({
@@ -71,7 +72,7 @@ async fn create_tag(
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
     let id: i64 =
-        sqlx::query_scalar("INSERT INTO tags (name, cluster_id) VALUES ($1, $2) RETURNING id")
+        crate::db::query_scalar("INSERT INTO tags (name, cluster_id) VALUES ($1, $2) RETURNING id")
             .bind(body.name.trim())
             .bind(body.cluster_id)
             .fetch_one(&state.db)
@@ -86,7 +87,7 @@ async fn delete_tag(
     Path((tag_id, cluster_id)): Path<(i64, i64)>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query("UPDATE tags SET deleted_at = NOW() WHERE id = $1 AND cluster_id = $2")
+    crate::db::query("UPDATE tags SET deleted_at = NOW() WHERE id = $1 AND cluster_id = $2")
         .bind(tag_id)
         .bind(cluster_id)
         .execute(&state.db)
@@ -99,7 +100,7 @@ async fn list_registries(
     State(state): State<AppState>,
     _user: AuthUser,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, name, hostname, login_required, username, auth_type, aliases
          FROM docker_registries WHERE deleted_at IS NULL ORDER BY id",
     )
@@ -131,7 +132,7 @@ async fn create_registry(
         Some(p) if !p.is_empty() => Some(state.crypto.encrypt(p)?),
         _ => None,
     };
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO docker_registries (name, hostname, login_required, username, password_encrypted, auth_type, aliases)
          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
     )
@@ -168,7 +169,7 @@ async fn update_registry(
         Some(p) if !p.is_empty() && p != "********" => Some(state.crypto.encrypt(p)?),
         _ => None,
     };
-    sqlx::query(
+    crate::db::query(
         "UPDATE docker_registries
          SET name = $1, hostname = $2, login_required = $3, username = $4,
              password_encrypted = COALESCE($5, password_encrypted),
@@ -204,7 +205,7 @@ async fn delete_registry(
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query("UPDATE docker_registries SET deleted_at = NOW() WHERE id = $1")
+    crate::db::query("UPDATE docker_registries SET deleted_at = NOW() WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await?;

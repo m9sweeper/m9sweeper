@@ -5,6 +5,7 @@
 //! using full `/api/falco/...` route paths merged directly onto the top-level router so
 //! query-string `?key=` webhook auth always resolves the unstripped path.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -14,7 +15,6 @@ use axum::{
 use m9_shared::auth::Authority;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{
     api::csv::{csv_download_response, escape_csv_field},
@@ -73,13 +73,13 @@ const fn default_true() -> bool {
 /// Checks whether an active `falco_rules` entry with `action` (`ignore` or `silence`)
 /// matches the event's rule name, optional image pattern, and cluster scope.
 async fn matches_falco_rule(
-    db: &sqlx::PgPool,
+    db: &crate::db::PgPool,
     action: &str,
     rule: &str,
     image: &str,
     cluster_id: i64,
 ) -> bool {
-    sqlx::query_scalar::<_, bool>(
+    crate::db::query_scalar::<_, bool>(
         "SELECT EXISTS(
             SELECT 1 FROM falco_rules r
             WHERE r.deleted_at IS NULL
@@ -106,7 +106,7 @@ async fn list_falco_events(
     _user: AuthUser,
     Query(q): Query<FalcoFilterQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, cluster_id, event_timestamp, namespace, container, image, rule, level, message, anomaly_signature
          FROM project_falco_logs
          WHERE ($1::BIGINT IS NULL OR cluster_id = $1)
@@ -144,7 +144,7 @@ async fn get_falco_event(
     _user: AuthUser,
     Path(event_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
-    let r = sqlx::query(
+    let r = crate::db::query(
         "SELECT id, cluster_id, event_timestamp, namespace, container, image, rule, level, message, raw, anomaly_signature
          FROM project_falco_logs WHERE id = $1",
     )
@@ -173,7 +173,7 @@ async fn count_falco_events(
     _user: AuthUser,
     Query(q): Query<FalcoFilterQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT DATE(calendar_date) AS day, COUNT(*)::BIGINT AS count
          FROM project_falco_logs
          WHERE ($1::BIGINT IS NULL OR cluster_id = $1)
@@ -235,7 +235,7 @@ async fn ingest_falco_event(
     let sig = sha256_hex(&format!("{cluster_id}|{rule}|{namespace}|{image}"));
     let global_sig = sha256_hex(&format!("{rule}|{image}"));
 
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO project_falco_logs
             (cluster_id, calendar_date, event_timestamp, namespace, container, image, rule, level, message, raw, anomaly_signature, anomaly_signature_global)
          VALUES ($1, CURRENT_DATE, NOW(), $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
@@ -255,7 +255,7 @@ async fn ingest_falco_event(
 
     let silenced = matches_falco_rule(&state.db, "silence", rule, image, cluster_id).await;
     if !silenced
-        && let Ok(Some(setting)) = sqlx::query(
+        && let Ok(Some(setting)) = crate::db::query(
             "SELECT send_notification_anomaly, anomaly_frequency_days, email_list, severity_level
              FROM falco_settings WHERE cluster_id = $1 AND send_notification_anomaly = TRUE",
         )
@@ -279,7 +279,7 @@ async fn ingest_falco_event(
         let level_matches =
             levels.is_empty() || levels.iter().any(|l| l.eq_ignore_ascii_case(priority));
         if level_matches {
-            let recently_sent: bool = sqlx::query_scalar(
+            let recently_sent: bool = crate::db::query_scalar(
                 "SELECT EXISTS(
                     SELECT 1 FROM falco_email
                     WHERE cluster_id = $1 AND anomaly_signature = $2
@@ -312,7 +312,7 @@ async fn ingest_falco_event(
                         )
                         .await;
                 }
-                let _ = sqlx::query(
+                let _ = crate::db::query(
                     "INSERT INTO falco_email (cluster_id, anomaly_signature, sent_at) VALUES ($1, $2, NOW())",
                 )
                 .bind(cluster_id)
@@ -332,7 +332,7 @@ async fn download_falco_csv(
     _user: AuthUser,
     Query(q): Query<FalcoFilterQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, cluster_id, event_timestamp, namespace, container, image, rule, level
          FROM project_falco_logs
          WHERE ($1::BIGINT IS NULL OR cluster_id = $1)
@@ -366,7 +366,7 @@ async fn get_falco_settings(
     Path(cluster_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let row = sqlx::query(
+    let row = crate::db::query(
         "SELECT send_notification_anomaly, anomaly_frequency_days, who_to_notify, email_list, severity_level
          FROM falco_settings WHERE cluster_id = $1",
     )
@@ -401,7 +401,7 @@ async fn save_falco_settings(
     Json(body): Json<FalcoSettingReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query(
+    crate::db::query(
         "INSERT INTO falco_settings (cluster_id, send_notification_anomaly, anomaly_frequency_days, who_to_notify, email_list, severity_level)
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (cluster_id) DO UPDATE SET
@@ -437,7 +437,7 @@ async fn list_falco_rules(
     State(state): State<AppState>,
     _user: AuthUser,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, action, falco_rule, image, all_clusters, all_namespaces
          FROM falco_rules WHERE deleted_at IS NULL ORDER BY id DESC",
     )
@@ -464,7 +464,7 @@ async fn create_falco_rule(
     Json(body): Json<FalcoRuleReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO falco_rules (action, falco_rule, image, all_clusters, all_namespaces)
          VALUES ($1, $2, $3, $4, $5) RETURNING id",
     )
@@ -486,7 +486,7 @@ async fn update_falco_rule(
     Json(body): Json<FalcoRuleReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE falco_rules SET action = $1, falco_rule = $2, image = $3, all_clusters = $4, all_namespaces = $5, updated_at = NOW()
          WHERE id = $6 AND deleted_at IS NULL",
     )
@@ -508,7 +508,7 @@ async fn delete_falco_rule(
     Path(rule_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query("UPDATE falco_rules SET deleted_at = NOW() WHERE id = $1")
+    crate::db::query("UPDATE falco_rules SET deleted_at = NOW() WHERE id = $1")
         .bind(rule_id)
         .execute(&state.db)
         .await?;

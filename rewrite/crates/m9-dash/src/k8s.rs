@@ -84,7 +84,7 @@ impl K8sClient {
 
     /// Parses a stored kubeconfig YAML string and constructs a `K8sClient`.
     pub fn from_kubeconfig_yaml(yaml: &str) -> AppResult<Self> {
-        let doc: Value = serde_yaml_ng::from_str(yaml)
+        let doc: Value = m9_shared::yaml::parse_yaml(yaml)
             .map_err(|e| AppError::BadRequest(format!("invalid kubeconfig YAML: {e}")))?;
         let server = doc
             .pointer("/clusters/0/cluster/server")

@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use sqlx::{PgPool, Row};
+use crate::db::{PgPool, Row};
 
 use crate::error::AppResult;
 
@@ -21,12 +21,12 @@ fn write_gauge_header(buf: &mut String, name: &str, help: &str) {
 
 /// Renders lightweight process & PostgreSQL `scan_jobs` queue depth gauges (`/api/v1/metrics`).
 pub async fn render_process_metrics(pool: &PgPool) -> AppResult<String> {
-    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_jobs WHERE status = 'queued'")
+    let queued: i64 = crate::db::query_scalar("SELECT COUNT(*) FROM scan_jobs WHERE status = 'queued'")
         .fetch_one(pool)
         .await
         .unwrap_or(0);
     let running: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM scan_jobs WHERE status = 'running'")
+        crate::db::query_scalar("SELECT COUNT(*) FROM scan_jobs WHERE status = 'running'")
             .fetch_one(pool)
             .await
             .unwrap_or(0);
@@ -50,7 +50,7 @@ pub async fn render_process_metrics(pool: &PgPool) -> AppResult<String> {
 /// Renders all 24 exact v1 environment metrics for Grafana dashboard & PrometheusRule compatibility.
 pub async fn render_environment_metrics(pool: &PgPool) -> AppResult<String> {
     let clusters =
-        sqlx::query("SELECT id, name FROM clusters WHERE deleted_at IS NULL ORDER BY id")
+        crate::db::query("SELECT id, name FROM clusters WHERE deleted_at IS NULL ORDER BY id")
             .fetch_all(pool)
             .await?;
 
@@ -117,7 +117,7 @@ pub async fn render_environment_metrics(pool: &PgPool) -> AppResult<String> {
         let cname: String = c.try_get("name")?;
         let lbl = esc_label(&cname);
 
-        let img_row = sqlx::query(
+        let img_row = crate::db::query(
             "SELECT
                 COUNT(*)::BIGINT AS running,
                 COUNT(*) FILTER (WHERE critical_issues + major_issues + medium_issues + low_issues + negligible_issues > 0)::BIGINT AS with_vulns,
@@ -170,7 +170,7 @@ pub async fn render_environment_metrics(pool: &PgPool) -> AppResult<String> {
         }
 
         // Latest kube-bench summary
-        let bench = sqlx::query(
+        let bench = crate::db::query(
             "SELECT results_summary FROM kube_bench WHERE cluster_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
         )
         .bind(cid)
@@ -207,7 +207,7 @@ pub async fn render_environment_metrics(pool: &PgPool) -> AppResult<String> {
         }
 
         // Latest cluster pentest / kube-hunter counts
-        let kh = sqlx::query(
+        let kh = crate::db::query(
             "SELECT vulnerabilities FROM kube_hunter WHERE cluster_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
         )
         .bind(cid)
@@ -241,7 +241,7 @@ pub async fn render_environment_metrics(pool: &PgPool) -> AppResult<String> {
         }
 
         // Per-namespace pod compliance gauges
-        let pod_rows = sqlx::query(
+        let pod_rows = crate::db::query(
             "SELECT namespace,
                     COUNT(*) FILTER (WHERE compliant = TRUE)::BIGINT AS ok,
                     COUNT(*) FILTER (WHERE compliant = FALSE)::BIGINT AS bad

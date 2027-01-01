@@ -3,8 +3,8 @@
 
 use std::collections::HashSet;
 
+use crate::db::Row;
 use serde_json::Value;
-use sqlx::Row;
 
 use crate::{
     error::AppResult,
@@ -185,7 +185,7 @@ async fn audit_cluster_rbac(k8s: &K8sClient) -> Vec<PostureFindingRow> {
 /// Synchronizes namespaces, pods, running container images (`containers`, `initContainers`,
 /// `ephemeralContainers`), and RBAC/PSA posture findings for every active cluster.
 pub async fn sync_all_clusters(state: &AppState) -> AppResult<()> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, name, kube_config_encrypted FROM clusters WHERE deleted_at IS NULL",
     )
     .fetch_all(&state.db)
@@ -217,7 +217,7 @@ pub async fn sync_all_clusters(state: &AppState) -> AppResult<()> {
                     if let Some(f) = audit_namespace_psa(&ns, name) {
                         posture_findings.push(f);
                     }
-                    let _ = sqlx::query(
+                    let _ = crate::db::query(
                         "INSERT INTO kubernetes_namespaces (cluster_id, name, k8s_uid, compliant, updated_at)
                          VALUES ($1, $2, $3, TRUE, NOW())
                          ON CONFLICT (cluster_id, name) DO UPDATE SET k8s_uid = EXCLUDED.k8s_uid, updated_at = NOW()",
@@ -234,12 +234,12 @@ pub async fn sync_all_clusters(state: &AppState) -> AppResult<()> {
         posture_findings.extend(audit_cluster_rbac(&k8s).await);
 
         // Replace live posture audit snapshot for this cluster
-        let _ = sqlx::query("DELETE FROM cluster_posture_findings WHERE cluster_id = $1")
+        let _ = crate::db::query("DELETE FROM cluster_posture_findings WHERE cluster_id = $1")
             .bind(cluster_id)
             .execute(&state.db)
             .await;
         for f in posture_findings {
-            let _ = sqlx::query(
+            let _ = crate::db::query(
                 "INSERT INTO cluster_posture_findings
                     (cluster_id, category, severity, resource_kind, resource_name, namespace, message, remediation)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -274,7 +274,7 @@ pub async fn sync_all_clusters(state: &AppState) -> AppResult<()> {
                     .and_then(Value::as_str)
                     .unwrap_or("Unknown");
 
-                if let Ok(pod_id) = sqlx::query_scalar::<_, i64>(
+                if let Ok(pod_id) = crate::db::query_scalar::<_, i64>(
                     "INSERT INTO kubernetes_pods (cluster_id, namespace, name, pod_uid, pod_status, updated_at)
                      VALUES ($1, $2, $3, $4, $5, NOW())
                      ON CONFLICT (cluster_id, namespace, name)
@@ -291,7 +291,7 @@ pub async fn sync_all_clusters(state: &AppState) -> AppResult<()> {
                 {
                     for (cname, ctype, raw_img) in extract_pod_container_images(&pod) {
                         if let Ok(parsed) = m9_shared::image_ref::ImageRef::parse(&raw_img)
-                            && let Ok(img_id) = sqlx::query_scalar::<_, i64>(
+                            && let Ok(img_id) = crate::db::query_scalar::<_, i64>(
                                 "INSERT INTO images (cluster_id, url, name, tag, running_in_cluster, updated_at)
                                  VALUES ($1, $2, $3, $4, TRUE, NOW())
                                  ON CONFLICT (cluster_id, LOWER(url), name, tag) WHERE deleted_at IS NULL
@@ -305,7 +305,7 @@ pub async fn sync_all_clusters(state: &AppState) -> AppResult<()> {
                             .fetch_one(&state.db)
                             .await
                         {
-                            let _ = sqlx::query(
+                            let _ = crate::db::query(
                                 "INSERT INTO pod_images (pod_id, image_id, container_name, container_type)
                                  VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
                             )

@@ -4,13 +4,13 @@
 //! - [`get_cluster_posture_audit`]: Kubernetes RBAC (`cluster-admin` / wildcard `*`) and
 //!   Pod Security Admission (`enforce=restricted`) posture findings captured by `cluster:sync`
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, State},
     routing::get,
 };
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{
     auth::AuthUser,
@@ -26,7 +26,7 @@ async fn cluster_health_probes(
     Path(cluster_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_human()?;
-    let cluster_row = sqlx::query(
+    let cluster_row = crate::db::query(
         "SELECT name, kube_config_encrypted, is_enforcement_enabled, is_image_scanning_enforcement_enabled
          FROM clusters WHERE id = $1 AND deleted_at IS NULL",
     )
@@ -79,7 +79,7 @@ async fn cluster_health_probes(
     // 2. Admission Webhook TLS + recent denies
     let tls_configured =
         state.config.tls_cert_path.is_some() && state.config.tls_key_path.is_some();
-    let recent_denies: i64 = sqlx::query_scalar(
+    let recent_denies: i64 = crate::db::query_scalar(
         "SELECT COUNT(*)::BIGINT FROM cluster_events
          WHERE cluster_id = $1 AND type = 'admission_deny' AND created_at > NOW() - INTERVAL '24 hours'",
     )
@@ -89,21 +89,21 @@ async fn cluster_health_probes(
     .unwrap_or(0);
 
     // 3. Trawler worker queue & last completed scan
-    let queued_jobs: i64 = sqlx::query_scalar(
+    let queued_jobs: i64 = crate::db::query_scalar(
         "SELECT COUNT(*)::BIGINT FROM scan_jobs WHERE cluster_id = $1 AND status IN ('queued', 'failed')",
     )
     .bind(cluster_id)
     .fetch_one(&state.db)
     .await
     .unwrap_or(0);
-    let running_jobs: i64 = sqlx::query_scalar(
+    let running_jobs: i64 = crate::db::query_scalar(
         "SELECT COUNT(*)::BIGINT FROM scan_jobs WHERE cluster_id = $1 AND status = 'running'",
     )
     .bind(cluster_id)
     .fetch_one(&state.db)
     .await
     .unwrap_or(0);
-    let last_scan_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+    let last_scan_at: Option<chrono::DateTime<chrono::Utc>> = crate::db::query_scalar(
         "SELECT MAX(last_scanned) FROM images WHERE cluster_id = $1 AND deleted_at IS NULL",
     )
     .bind(cluster_id)
@@ -113,7 +113,7 @@ async fn cluster_health_probes(
     .flatten();
 
     // 5. Falco ingestion & notification status
-    let falco_24h: i64 = sqlx::query_scalar(
+    let falco_24h: i64 = crate::db::query_scalar(
         "SELECT COUNT(*)::BIGINT FROM project_falco_logs
          WHERE cluster_id = $1 AND event_timestamp > NOW() - INTERVAL '24 hours'",
     )
@@ -121,7 +121,7 @@ async fn cluster_health_probes(
     .fetch_one(&state.db)
     .await
     .unwrap_or(0);
-    let last_falco_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+    let last_falco_at: Option<chrono::DateTime<chrono::Utc>> = crate::db::query_scalar(
         "SELECT MAX(event_timestamp) FROM project_falco_logs WHERE cluster_id = $1",
     )
     .bind(cluster_id)
@@ -129,7 +129,7 @@ async fn cluster_health_probes(
     .await
     .ok()
     .flatten();
-    let falco_notify: bool = sqlx::query_scalar(
+    let falco_notify: bool = crate::db::query_scalar(
         "SELECT send_notification_anomaly FROM falco_settings WHERE cluster_id = $1",
     )
     .bind(cluster_id)
@@ -140,7 +140,7 @@ async fn cluster_health_probes(
     .unwrap_or(false);
 
     // 6. CIS kube-bench & trivy-k8s cluster pentest freshness
-    let last_kube_bench_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+    let last_kube_bench_at: Option<chrono::DateTime<chrono::Utc>> = crate::db::query_scalar(
         "SELECT MAX(created_at) FROM kube_bench WHERE cluster_id = $1 AND deleted_at IS NULL",
     )
     .bind(cluster_id)
@@ -148,7 +148,7 @@ async fn cluster_health_probes(
     .await
     .ok()
     .flatten();
-    let last_pentest_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+    let last_pentest_at: Option<chrono::DateTime<chrono::Utc>> = crate::db::query_scalar(
         "SELECT MAX(created_at) FROM kube_hunter WHERE cluster_id = $1 AND deleted_at IS NULL",
     )
     .bind(cluster_id)
@@ -205,13 +205,13 @@ async fn get_cluster_posture_audit(
 ) -> AppResult<Json<Value>> {
     user.require_human()?;
     let cluster_name: String =
-        sqlx::query_scalar("SELECT name FROM clusters WHERE id = $1 AND deleted_at IS NULL")
+        crate::db::query_scalar("SELECT name FROM clusters WHERE id = $1 AND deleted_at IS NULL")
             .bind(cluster_id)
             .fetch_optional(&state.db)
             .await?
             .ok_or_else(|| AppError::NotFound("cluster not found".into()))?;
 
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, category, severity, resource_kind, resource_name, namespace, message, remediation, created_at
          FROM cluster_posture_findings
          WHERE cluster_id = $1

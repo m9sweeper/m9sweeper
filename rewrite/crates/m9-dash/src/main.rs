@@ -7,10 +7,13 @@ mod cli;
 mod config;
 mod cron;
 mod crypto;
+mod db;
 mod error;
 mod k8s;
+mod ldap_client;
 mod mailer;
 mod metrics;
+mod smtp;
 mod state;
 mod static_assets;
 mod tls;
@@ -18,24 +21,61 @@ mod tls;
 use std::net::SocketAddr;
 
 use tokio::net::TcpListener;
-use tracing_subscriber::{EnvFilter, fmt};
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::fmt;
 
 use crate::{config::AppConfig, state::AppState};
 
+/// Lightweight `RUST_LOG` parser (eliminates `tracing-subscriber/env-filter` + regex engine).
+fn parse_rust_log_level(default: LevelFilter) -> LevelFilter {
+    let Ok(raw) = std::env::var("RUST_LOG") else {
+        return default;
+    };
+    let mut best: Option<LevelFilter> = None;
+    for directive in raw.split(',') {
+        let level_str = directive
+            .rsplit_once('=')
+            .map_or(directive, |(_, lvl)| lvl)
+            .trim();
+        let parsed = match level_str.to_ascii_lowercase().as_str() {
+            "off" => Some(LevelFilter::OFF),
+            "error" => Some(LevelFilter::ERROR),
+            "warn" => Some(LevelFilter::WARN),
+            "info" => Some(LevelFilter::INFO),
+            "debug" => Some(LevelFilter::DEBUG),
+            "trace" => Some(LevelFilter::TRACE),
+            _ => None,
+        };
+        if let Some(lvl) = parsed {
+            best = Some(match best {
+                Some(prev) => prev.max(lvl),
+                None => lvl,
+            });
+        }
+    }
+    best.unwrap_or(default)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    fmt().with_env_filter(filter).json().init();
+    fmt()
+        .with_max_level(parse_rust_log_level(LevelFilter::INFO))
+        .json()
+        .init();
 
     let config = AppConfig::from_env();
     let mut args = std::env::args().skip(1);
 
     match args.next().as_deref() {
         Some("--help" | "-h" | "help") => {
-            println!("Usage: m9-dash [serve | cli <subcommand>]");
+            println!("Usage: m9-dash [serve | healthcheck | cli <subcommand>]");
             println!(
                 "CLI subcommands: info, database:wait, database:migrate, users:init, cluster:seed, registries:init, cluster:sync, populate:kubernetes-history, sync:exception-status, retention:prune"
             );
+            return Ok(());
+        }
+        Some("healthcheck") => {
+            run_healthcheck(config.port).await?;
             return Ok(());
         }
         Some("cli") => match args.next().as_deref() {
@@ -104,7 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             other => return Err(format!("unknown cli subcommand: {other:?}").into()),
         },
         Some("serve") | None => {
-            let pool = sqlx::postgres::PgPoolOptions::new()
+            let pool = crate::db::postgres::PgPoolOptions::new()
                 .max_connections(config.db_max_connections)
                 .connect_lazy(&config.database_url)?;
 
@@ -143,6 +183,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Pure-Rust shell-free container health probe (`m9-dash healthcheck`) for `FROM scratch` images.
+async fn run_healthcheck(port: u16) -> Result<(), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()?;
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/api/health"))
+        .send()
+        .await?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("health endpoint returned HTTP {}", resp.status()).into())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -155,7 +211,7 @@ mod tests {
 
     fn test_state() -> AppState {
         let cfg = AppConfig::from_env();
-        let pool = sqlx::postgres::PgPoolOptions::new()
+        let pool = crate::db::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://m9sweeper:pass@127.0.0.1:5432/m9sweeper")
             .unwrap();
         AppState::new(pool, cfg).unwrap()
@@ -223,6 +279,18 @@ mod tests {
             5,
             "expected all 5 embedded Rego v1 Gatekeeper blueprints"
         );
+        for (name, yaml) in static_assets::list_embedded_blueprints() {
+            let parsed = m9_shared::yaml::parse_yaml(yaml).unwrap();
+            assert_eq!(parsed["apiVersion"], "templates.gatekeeper.sh/v1");
+            assert_eq!(parsed["kind"], "ConstraintTemplate");
+            assert_eq!(parsed["metadata"]["name"], name);
+            assert!(
+                parsed["spec"]["targets"][0]["code"][0]["source"]["rego"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("package ") && r.contains("violation")),
+                "blueprint {name} missing parsed Rego v1 source"
+            );
+        }
     }
 
     #[test]
@@ -320,7 +388,7 @@ mod tests {
     async fn falco_only_bulkhead_mode_exposes_falco_and_hides_control_plane() {
         let mut cfg = AppConfig::from_env();
         cfg.server_mode = config::ServerMode::FalcoOnly;
-        let pool = sqlx::postgres::PgPoolOptions::new()
+        let pool = crate::db::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://m9sweeper:pass@127.0.0.1:5432/m9sweeper")
             .unwrap();
         let app = api::build_app_router(AppState::new(pool, cfg).unwrap());
@@ -394,5 +462,49 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "SPA route failed: {route}");
         }
+    }
+
+    #[tokio::test]
+    async fn healthcheck_subcommand_checks_200_503_and_unreachable() {
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_app = axum::Router::new().route(
+            "/api/health",
+            axum::routing::get(|| async { StatusCode::OK }),
+        );
+        let ok_server = tokio::spawn(async move {
+            let _ = axum::serve(ok_listener, ok_app).await;
+        });
+        assert!(
+            run_healthcheck(ok_port).await.is_ok(),
+            "healthcheck should succeed on HTTP 200"
+        );
+        ok_server.abort();
+
+        let degraded_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let degraded_port = degraded_listener.local_addr().unwrap().port();
+        let degraded_app = axum::Router::new().route(
+            "/api/health",
+            axum::routing::get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        );
+        let degraded_server = tokio::spawn(async move {
+            let _ = axum::serve(degraded_listener, degraded_app).await;
+        });
+        assert!(
+            run_healthcheck(degraded_port).await.is_err(),
+            "healthcheck should fail on HTTP 503"
+        );
+        degraded_server.abort();
+
+        let closed_port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert!(
+            run_healthcheck(closed_port).await.is_err(),
+            "healthcheck should fail when port is closed"
+        );
     }
 }

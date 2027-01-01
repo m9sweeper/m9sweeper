@@ -1,14 +1,13 @@
-//! Outbound HTML email delivery supporting SendGrid HTTP v3 and pure-Rust SMTP (`lettre`).
+//! Outbound HTML email delivery supporting SendGrid HTTP v3 and our pure-Rust async SMTP client ([`crate::smtp`]).
 
 use std::sync::Arc;
 
-use lettre::{
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::header::ContentType,
-    transport::smtp::authentication::Credentials,
-};
 use serde_json::json;
 
-use crate::config::AppConfig;
+use crate::{
+    config::AppConfig,
+    smtp::{SmtpMessage, send_html_email},
+};
 
 /// Dual-transport email dispatcher (prefers SendGrid when `SENDGRID_API_KEY` is set, else SMTP).
 #[derive(Clone)]
@@ -49,32 +48,17 @@ impl Mailer {
         }
 
         if let Some(host) = &self.config.smtp_host {
-            let from_addr = self
-                .config
-                .smtp_from
-                .parse()
-                .map_err(|e| format!("invalid SMTP_FROM: {e}"))?;
-            let to_addr = to
-                .parse()
-                .map_err(|e| format!("invalid recipient {to}: {e}"))?;
-            let email = Message::builder()
-                .from(from_addr)
-                .to(to_addr)
-                .subject(subject)
-                .header(ContentType::TEXT_HTML)
-                .body(html_body.to_string())
-                .map_err(|e| format!("mail build error: {e}"))?;
-
-            let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
-                .port(self.config.smtp_port);
-            if let (Some(u), Some(p)) = (&self.config.smtp_username, &self.config.smtp_password) {
-                builder = builder.credentials(Credentials::new(u.clone(), p.clone()));
-            }
-            let mailer = builder.build();
-            mailer
-                .send(email)
-                .await
-                .map_err(|e| format!("smtp send error: {e}"))?;
+            send_html_email(&SmtpMessage {
+                host,
+                port: self.config.smtp_port,
+                username: self.config.smtp_username.as_deref(),
+                password: self.config.smtp_password.as_deref(),
+                from: &self.config.smtp_from,
+                to,
+                subject,
+                html_body,
+            })
+            .await?;
             return Ok(());
         }
 

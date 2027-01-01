@@ -15,7 +15,7 @@ Before starting any work package, consult the modular specification in [`./speci
 ## 1. System Architecture Summary
 
 - **`crates/m9-shared`**: Pure-Rust domain library (zero web/DB frameworks). Contains shared DTOs, RBAC enums, OCI image reference parser, CVE/policy/exception compliance engine, and native pure-Rust Kubesec scoring engine.
-- **`crates/m9-dash`**: Single static Rust binary (`axum 0.8` + `tokio` + `sqlx 0.9` + `reqwest`/`rustls`). Serves the REST API + static OpenAPI 3.1, Kubernetes `AdmissionReview` `v1` webhook, in-house K8s REST client (zero `kube`/`k8s-openapi` bloat), pre-compressed embedded Svelte 5 SPA & `/docs` (`build.rs` `include_bytes!`), opaque revocable DB sessions, Prometheus text metrics, advisory-locked in-process cron scheduler, and `m9-dash cli` commands.
+- **`crates/m9-dash`**: Single static Rust binary (`axum 0.8` + `tokio` + direct `sqlx-core`/`sqlx-postgres 0.9` + `reqwest`/`rustls`/`ring`). Serves the REST API + static OpenAPI 3.1, Kubernetes `AdmissionReview` `v1` webhook, in-house K8s REST client (zero `kube`/`k8s-openapi`), in-house safe-Rust YAML 1.2 parser (zero `unsafe-libyaml`), in-house RFC 4511/4515 LDAPv3 client (zero `ldap3`), in-house async SMTP client (zero `lettre`), pre-compressed embedded Svelte 5 SPA & `/docs` (`build.rs` `include_bytes!`), opaque revocable DB sessions, Prometheus text metrics, advisory-locked in-process cron scheduler, and `m9-dash cli` commands.
 - **`crates/m9-trawler`**: Lightweight static Rust binary supporting **three modes**: cluster worker (`m9-trawler listen`, PostgreSQL `SKIP LOCKED` — **no RabbitMQ**), standalone CI/CD (`m9-trawler scan`, exit code `0`/`2`/`1`), and cluster posture/pentest (`m9-trawler k8s-scan` via `charts/trivy-k8s`, replacing archived `kube-hunter`), executing SHA256-pinned `trivy` with **zero shell** and persistent DB caching.
 - **`frontend/`**: Pure **Svelte 5** (Runes) + **Vite** + **Tailwind CSS v4** + **DaisyUI v5** SPA with **zero runtime npm dependencies** (no SvelteKit framework layer).
 - **`docs/`**: Pure Svelte 5 + Vite static documentation site embedded at `/docs` (`build.rs` `include_bytes!`) with Playwright screenshot capture & AI walkthrough drift verification.
@@ -26,7 +26,7 @@ Before starting any work package, consult the modular specification in [`./speci
 ## 2. Non-Negotiable Security, Dependency & Performance Rules
 
 ### Rust (`Cargo.toml` / `deny.toml`)
-1. **Pure-Rust TLS Only:** Use `rustls` everywhere (`sqlx`, `reqwest`, `kube`, `ldap3`, `lettre`). **`openssl`, `openssl-sys`, and `native-tls` are strictly banned** in `deny.toml`.
+1. **Pure-Rust TLS & Minimal Supply Chain:** Use `rustls` + `ring` everywhere (`sqlx-core`, `reqwest`, `tls`, `smtp`, `ldap_client`). **`openssl`, `openssl-sys`, `native-tls`, `lettre`, `ldap3`, `serde_yaml_ng`, `unsafe-libyaml`, `rustls-pemfile`, `chacha20poly1305`, and umbrella `sqlx`/`sqlx-mysql`/`sqlx-sqlite`/`sqlx-macros` are strictly banned** in `deny.toml`.
 2. **No Monolithic Cloud SDKs:** Do not add `aws-sdk-*`, GCP, or Azure SDK bundles. Use our lightweight pure-Rust SigV4 signer + `reqwest` for ECR and S3.
 3. **Zero-Shell Subprocesses:** Never call `sh -c`, `bash -c`, or `cmd /C`. Always invoke binaries (e.g., `trivy`) via `tokio::process::Command::new("trivy").args([...]).env(...)`.
 4. **No `.unwrap()` / `.expect()` / `panic!()` in non-test code:** Return typed `AppError` results everywhere.
@@ -38,7 +38,7 @@ Before starting any work package, consult the modular specification in [`./speci
 6. **Secrets & Cryptography:**
    - Hash passwords with **Argon2id** (transparently upgrading legacy bcrypt hashes if enabled).
    - Hash API keys with SHA-256 + constant-time verification; never store or re-expose plaintext API keys.
-   - Encrypt `kube_config`, registry credentials, and external auth configs at rest with **XChaCha20-Poly1305** (`M9_ENCRYPTION_KEY`).
+   - Encrypt `kube_config`, registry credentials, and external auth configs at rest with **HKDF-SHA256 + ChaCha20-Poly1305** via `ring` (`M9_ENCRYPTION_KEY`).
    - Never log tokens, passwords, kubeconfigs, or Authorization headers.
 
 ### Frontend (`frontend/package.json`)
@@ -59,7 +59,7 @@ Before starting any work package, consult the modular specification in [`./speci
 - **Kubernetes 1.34–1.38 Charts:**
   - **Banned APIs:** `policy/v1beta1` (`PodSecurityPolicy`), `batch/v1beta1`, `extensions/v1beta1`, `networking.k8s.io/v1beta1`, `admissionregistration.k8s.io/v1beta1`, legacy `kubernetes.io/ingress.class` annotations, and removed commercial `licenseKey`/`instanceKey` values.
   - **Webhook TLS:** Support zero-config Helm `genSelfSignedCert` + `lookup` (default, no cert churn on upgrade) AND optional `cert-manager` (`cert-manager.io/v1` `Certificate` + `inject-ca-from`).
-  - **PSS `restricted`:** `runAsNonRoot: true`, UID/GID `1050`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile.type: RuntimeDefault`.
+  - **PSS `restricted`:** `runAsNonRoot: true`, UID/GID `10050` (`> 10000`), `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile.type: RuntimeDefault`.
   - **Immutable Pinning:** Pin base container images and Trivy binary downloads by exact SHA256 digest.
 
 ---

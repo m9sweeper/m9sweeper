@@ -4,6 +4,7 @@
 //! Secret keys (`clientSecret`, `adminPassword`) are redacted to `"********"` on read
 //! and preserved automatically on update when the placeholder is echoed back.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -12,7 +13,6 @@ use axum::{
 use m9_shared::auth::Authority;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{
     auth::{AuthUser, record_audit},
@@ -81,7 +81,7 @@ async fn list_providers(
     user: AuthUser,
 ) -> AppResult<Json<Vec<Value>>> {
     user.require_any(&[Authority::SuperAdmin])?;
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, auth_name, auth_type, provider_type, auth_config_encrypted, is_active, is_redirectable
          FROM external_auth_config WHERE deleted_at IS NULL ORDER BY id",
     )
@@ -120,7 +120,7 @@ async fn create_provider(
     let cfg_json = serde_json::to_string(&body.auth_config)
         .map_err(|_| AppError::BadRequest("invalid authConfig JSON".into()))?;
     let encrypted = state.crypto.encrypt(&cfg_json)?;
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO external_auth_config (auth_name, auth_type, provider_type, auth_config_encrypted, is_active, is_redirectable)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
     )
@@ -152,7 +152,7 @@ async fn update_provider(
     Json(body): Json<ProviderUpsertRequest>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin])?;
-    let existing_cfg = sqlx::query_scalar::<_, String>(
+    let existing_cfg = crate::db::query_scalar::<_, String>(
         "SELECT auth_config_encrypted FROM external_auth_config WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(auth_id)
@@ -166,7 +166,7 @@ async fn update_provider(
     let cfg_json = serde_json::to_string(&merged)
         .map_err(|_| AppError::BadRequest("invalid authConfig JSON".into()))?;
     let encrypted = state.crypto.encrypt(&cfg_json)?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE external_auth_config
          SET auth_name = $1, auth_type = $2, provider_type = $3, auth_config_encrypted = $4,
              is_active = $5, is_redirectable = $6, updated_at = NOW()
@@ -200,7 +200,7 @@ async fn delete_provider(
     Path(auth_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin])?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE external_auth_config SET deleted_at = NOW(), is_active = FALSE WHERE id = $1",
     )
     .bind(auth_id)

@@ -3,7 +3,7 @@
 //!
 //! Organized into four cohesive submodules:
 //! - [`local`]: Local email/password login (rate-limited), session validation, logout, password reset & activation
-//! - [`ldap`]: Pure-Rust `ldap3` bind and 14-field group-overrides-default authority resolution
+//! - [`ldap`]: In-house pure-Rust RFC 4511/4515 LDAPv3 bind and 14-field group-overrides-default authority resolution
 //! - [`oauth2`]: OAuth2/OIDC PKCE (`S256`) login, encrypted state cookie, URL/domain & `email_verified` guards
 //! - [`providers`]: SuperAdmin CRUD for external auth providers with XChaCha20-Poly1305 encryption and secret redaction
 
@@ -17,13 +17,13 @@ pub use ldap::resolve_ldap_authority;
 #[cfg(test)]
 pub use oauth2::validate_external_http_url;
 
+use crate::db::Row;
 use axum::{
     Router,
     http::{HeaderMap, HeaderValue, header},
 };
 use chrono::{Duration, Utc};
 use m9_shared::auth::Authority;
-use sqlx::Row;
 
 use crate::{
     auth::{AuthUser, SESSION_COOKIE_NAME, load_user_by_id},
@@ -75,7 +75,7 @@ pub(super) async fn create_session_cookie(
     let token_hash = sha256_hex(&raw_token);
     let expires_at = Utc::now() + Duration::hours(state.config.session_ttl_hours);
 
-    sqlx::query("INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1, $2, $3)")
+    crate::db::query("INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1, $2, $3)")
         .bind(user_id)
         .bind(&token_hash)
         .bind(expires_at)
@@ -100,14 +100,14 @@ pub(super) async fn create_session_cookie(
 /// - Deactivated external accounts remain blocked (`is_active == false` → `403 Forbidden`).
 /// - For LDAP logins, the user's authorities are synchronized to match current LDAP groups.
 pub(super) async fn upsert_external_user(
-    db: &sqlx::PgPool,
+    db: &crate::db::PgPool,
     email: &str,
     first_name: &str,
     last_name: &str,
     source_system: &str,
     authority: Authority,
 ) -> AppResult<i64> {
-    if let Some(existing) = sqlx::query(
+    if let Some(existing) = crate::db::query(
         "SELECT id, source_system, is_active FROM users WHERE LOWER(email) = LOWER($1) AND deleted_at IS NULL",
     )
     .bind(email)
@@ -128,11 +128,11 @@ pub(super) async fn upsert_external_user(
         }
 
         if source_system == "ldap" {
-            sqlx::query("UPDATE user_authorities SET active = FALSE WHERE user_id = $1")
+            crate::db::query("UPDATE user_authorities SET active = FALSE WHERE user_id = $1")
                 .bind(existing_id)
                 .execute(db)
                 .await?;
-            sqlx::query(
+            crate::db::query(
                 "INSERT INTO user_authorities (user_id, authority_id, active) VALUES ($1, $2, TRUE)
                  ON CONFLICT (user_id, authority_id) DO UPDATE SET active = TRUE",
             )
@@ -144,7 +144,7 @@ pub(super) async fn upsert_external_user(
         return Ok(existing_id);
     }
 
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO users (first_name, last_name, email, phone, is_active, source_system)
          VALUES ($1, $2, $3, '', TRUE, $4) RETURNING id",
     )
@@ -155,7 +155,7 @@ pub(super) async fn upsert_external_user(
     .fetch_one(db)
     .await?;
 
-    sqlx::query(
+    crate::db::query(
         "INSERT INTO user_authorities (user_id, authority_id, active) VALUES ($1, $2, TRUE) ON CONFLICT DO NOTHING",
     )
     .bind(id)

@@ -22,7 +22,8 @@ rules:
     resources: ["constrainttemplates"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["constraints.gatekeeper.sh"]
-    resources: ["*"]
+    resources:
+      {{- toYaml .Values.dash.gatekeeper.constraintResources | nindent 6 }}
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

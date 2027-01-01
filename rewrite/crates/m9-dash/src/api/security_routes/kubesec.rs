@@ -1,5 +1,6 @@
 //! Native in-process pure-Rust Kubesec manifest scoring endpoints (zero external sidecar).
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -8,7 +9,6 @@ use axum::{
 use m9_shared::kubesec;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{auth::AuthUser, error::AppResult, state::AppState};
 
@@ -47,7 +47,7 @@ async fn kubesec_list_namespaces(
     Query(q): Query<KubesecClusterQuery>,
 ) -> AppResult<Json<Vec<String>>> {
     let cid = q.cluster.or(q.cluster_id);
-    let rows: Vec<String> = sqlx::query_scalar(
+    let rows: Vec<String> = crate::db::query_scalar(
         "SELECT name FROM kubernetes_namespaces WHERE ($1::BIGINT IS NULL OR cluster_id = $1) ORDER BY name",
     )
     .bind(cid)
@@ -63,7 +63,7 @@ async fn kubesec_list_pods(
     Query(q): Query<KubesecClusterQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
     let cid = q.cluster.or(q.cluster_id);
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, namespace, name FROM kubernetes_pods WHERE ($1::BIGINT IS NULL OR cluster_id = $1) ORDER BY namespace, name LIMIT 200",
     )
     .bind(cid)

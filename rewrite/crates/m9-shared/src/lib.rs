@@ -10,6 +10,7 @@ pub mod kubesec;
 pub mod sbom;
 pub mod sigv4;
 pub mod trivy;
+pub mod yaml;
 
 pub const APP_NAME: &str = "m9sweeper";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

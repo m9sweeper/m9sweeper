@@ -5,6 +5,7 @@
 //! atomically inside a single transaction in [`complete_scan_job`] (persisting image
 //! summary counts, individual CVE rows, and optional CycloneDX SBOM components).
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -15,7 +16,6 @@ use axum::{
 use m9_shared::{auth::Authority, sbom::SbomComponent};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{
@@ -108,7 +108,7 @@ async fn claim_scan_job(
     Json(body): Json<ClaimJobReq>,
 ) -> AppResult<impl IntoResponse> {
     user.require_any(&[Authority::Trawler, Authority::SuperAdmin])?;
-    let row = sqlx::query(
+    let row = crate::db::query(
         "WITH next_job AS (
             SELECT id FROM scan_jobs
             WHERE (status IN ('queued', 'failed') AND next_run_at <= NOW())
@@ -151,7 +151,7 @@ async fn heartbeat_scan_job(
     Json(body): Json<ClaimJobReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::Trawler, Authority::SuperAdmin])?;
-    let res = sqlx::query(
+    let res = crate::db::query(
         "UPDATE scan_jobs SET locked_until = NOW() + INTERVAL '5 minutes', updated_at = NOW()
          WHERE id = $1 AND worker_id = $2 AND status = 'running'",
     )
@@ -178,7 +178,7 @@ async fn complete_scan_job(
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::Trawler, Authority::SuperAdmin])?;
     let mut tx = state.db.begin().await?;
-    let row = sqlx::query(
+    let row = crate::db::query(
         "UPDATE scan_jobs SET status = 'completed', updated_at = NOW()
          WHERE id = $1 AND worker_id = $2 AND status = 'running'
          RETURNING image_id",
@@ -190,7 +190,7 @@ async fn complete_scan_job(
     .ok_or_else(|| AppError::Conflict("job lease lost or already completed".into()))?;
 
     let image_id: i64 = row.try_get("image_id")?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE images
          SET docker_image_id = COALESCE($1, docker_image_id),
              critical_issues = $2, major_issues = $3, medium_issues = $4,
@@ -209,7 +209,7 @@ async fn complete_scan_job(
     .execute(&mut *tx)
     .await?;
 
-    let scan_result_id: i64 = sqlx::query_scalar(
+    let scan_result_id: i64 = crate::db::query_scalar(
         "INSERT INTO image_scan_results
             (image_id, summary, policy_status, critical_issues, major_issues, medium_issues, low_issues, negligible_issues, started_at, finished_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
@@ -227,7 +227,7 @@ async fn complete_scan_job(
     .await?;
 
     for iss in &body.issues {
-        sqlx::query(
+        crate::db::query(
             "INSERT INTO image_scan_results_issues
                 (image_results_id, type, severity, is_compliant, is_fixable, package_name, installed_version, fixed_version, description, extra_data)
              VALUES ($1, $2, $3, FALSE, $4, $5, $6, $7, $8, $9)",
@@ -248,7 +248,7 @@ async fn complete_scan_job(
     let mut sbom_components_stored: usize = 0;
     if let Some(ref sbom) = body.sbom {
         let comp_count = i32::try_from(sbom.components.len().min(5000)).unwrap_or(0);
-        let sbom_id: i64 = sqlx::query_scalar(
+        let sbom_id: i64 = crate::db::query_scalar(
             "INSERT INTO image_sboms (image_id, format, spec_version, component_count, raw_sbom, updated_at)
              VALUES ($1, $2, $3, $4, $5, NOW())
              ON CONFLICT (image_id) DO UPDATE
@@ -267,13 +267,13 @@ async fn complete_scan_job(
         .fetch_one(&mut *tx)
         .await?;
 
-        sqlx::query("DELETE FROM image_sbom_components WHERE image_id = $1")
+        crate::db::query("DELETE FROM image_sbom_components WHERE image_id = $1")
             .bind(image_id)
             .execute(&mut *tx)
             .await?;
 
         for comp in sbom.components.iter().take(5000) {
-            sqlx::query(
+            crate::db::query(
                 "INSERT INTO image_sbom_components (image_id, sbom_id, name, version, purl, component_type, license)
                  VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
@@ -308,7 +308,7 @@ async fn fail_scan_job(
     Json(body): Json<FailJobReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::Trawler, Authority::SuperAdmin])?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE scan_jobs
          SET status = CASE WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'failed' END,
              next_run_at = NOW() + INTERVAL '2 minutes',

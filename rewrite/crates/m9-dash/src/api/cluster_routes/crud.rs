@@ -4,6 +4,7 @@
 //! Cluster kubeconfig credentials are encrypted at rest with XChaCha20-Poly1305
 //! and never returned in API responses.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -12,7 +13,6 @@ use axum::{
 use m9_shared::auth::Authority;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{
     auth::{AuthUser, record_audit},
@@ -80,7 +80,7 @@ struct GroupSearchQuery {
 }
 
 /// Maps a `clusters` SQL row to its public JSON representation (kubeconfig intentionally excluded).
-fn map_cluster_row(r: &sqlx::postgres::PgRow) -> AppResult<Value> {
+fn map_cluster_row(r: &crate::db::postgres::PgRow) -> AppResult<Value> {
     Ok(json!({
         "id": r.try_get::<i64, _>("id")?,
         "name": r.try_get::<String, _>("name")?,
@@ -101,7 +101,7 @@ async fn list_cluster_groups(
     State(state): State<AppState>,
     _user: AuthUser,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, name, created_at FROM cluster_group WHERE deleted_at IS NULL ORDER BY id",
     )
     .fetch_all(&state.db)
@@ -122,11 +122,12 @@ async fn get_cluster_group(
     _user: AuthUser,
     Path(group_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
-    let r = sqlx::query("SELECT id, name FROM cluster_group WHERE id = $1 AND deleted_at IS NULL")
-        .bind(group_id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("cluster group not found".into()))?;
+    let r =
+        crate::db::query("SELECT id, name FROM cluster_group WHERE id = $1 AND deleted_at IS NULL")
+            .bind(group_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| AppError::NotFound("cluster group not found".into()))?;
     Ok(Json(json!({
         "id": r.try_get::<i64, _>("id")?,
         "name": r.try_get::<String, _>("name")?,
@@ -140,7 +141,7 @@ async fn create_cluster_group(
     Json(body): Json<ClusterGroupReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO cluster_group (name, user_id) VALUES ($1, $2) RETURNING id",
     )
     .bind(body.name.trim())
@@ -167,7 +168,7 @@ async fn update_cluster_group(
     Json(body): Json<ClusterGroupReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE cluster_group SET name = $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL",
     )
     .bind(body.name.trim())
@@ -193,7 +194,7 @@ async fn delete_cluster_group(
     Path(group_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let active_clusters: i64 = sqlx::query_scalar(
+    let active_clusters: i64 = crate::db::query_scalar(
         "SELECT COUNT(*) FROM clusters WHERE group_id = $1 AND deleted_at IS NULL",
     )
     .bind(group_id)
@@ -204,7 +205,7 @@ async fn delete_cluster_group(
             "cannot delete non-empty cluster group".into(),
         ));
     }
-    sqlx::query("UPDATE cluster_group SET deleted_at = NOW() WHERE id = $1")
+    crate::db::query("UPDATE cluster_group SET deleted_at = NOW() WHERE id = $1")
         .bind(group_id)
         .execute(&state.db)
         .await?;
@@ -225,7 +226,7 @@ async fn list_clusters(
     State(state): State<AppState>,
     _user: AuthUser,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, name, group_id, ip_address, port, context, tags, grace_period_days,
                 is_enforcement_enabled, is_image_scanning_enforcement_enabled, last_scanned_at
          FROM clusters WHERE deleted_at IS NULL ORDER BY id",
@@ -245,7 +246,7 @@ async fn get_cluster(
     _user: AuthUser,
     Path(cluster_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
-    let r = sqlx::query(
+    let r = crate::db::query(
         "SELECT id, name, group_id, ip_address, port, context, tags, grace_period_days,
                 is_enforcement_enabled, is_image_scanning_enforcement_enabled, last_scanned_at
          FROM clusters WHERE id = $1 AND deleted_at IS NULL",
@@ -264,7 +265,7 @@ async fn get_cluster_by_name(
     Path(cluster_name): Path<String>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin, Authority::Trawler])?;
-    let r = sqlx::query(
+    let r = crate::db::query(
         "SELECT id, name, group_id, ip_address, port, context, tags, grace_period_days,
                 is_enforcement_enabled, is_image_scanning_enforcement_enabled, last_scanned_at
          FROM clusters WHERE LOWER(name) = LOWER($1) AND deleted_at IS NULL",
@@ -284,7 +285,7 @@ async fn list_clusters_by_group(
     Query(q): Query<GroupSearchQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
     let search_like = q.search.map(|s| format!("%{}%", s.trim()));
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, name, group_id, ip_address, port, context, tags, grace_period_days,
                 is_enforcement_enabled, is_image_scanning_enforcement_enabled, last_scanned_at
          FROM clusters
@@ -314,7 +315,7 @@ async fn create_cluster(
         Some(kc) if !kc.trim().is_empty() => Some(state.crypto.encrypt(kc)?),
         _ => None,
     };
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO clusters (name, group_id, ip_address, port, context, kube_config_encrypted, grace_period_days)
          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
     )
@@ -352,7 +353,7 @@ async fn update_cluster(
         Some(kc) if !kc.trim().is_empty() => Some(state.crypto.encrypt(kc)?),
         _ => None,
     };
-    sqlx::query(
+    crate::db::query(
         "UPDATE clusters
          SET name = $1, group_id = $2, ip_address = $3, port = $4, context = $5,
              kube_config_encrypted = COALESCE($6, kube_config_encrypted),
@@ -388,7 +389,7 @@ async fn delete_cluster(
     Path(cluster_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query("UPDATE clusters SET deleted_at = NOW() WHERE id = $1")
+    crate::db::query("UPDATE clusters SET deleted_at = NOW() WHERE id = $1")
         .bind(cluster_id)
         .execute(&state.db)
         .await?;
@@ -433,7 +434,7 @@ async fn activate_webhook(
     Json(body): Json<ToggleReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE clusters SET is_enforcement_enabled = $1, updated_at = NOW() WHERE id = $2",
     )
     .bind(body.value)
@@ -462,7 +463,7 @@ async fn activate_image_scanning_enforcement(
     Json(body): Json<ToggleReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE clusters SET is_image_scanning_enforcement_enabled = $1, updated_at = NOW() WHERE id = $2",
     )
     .bind(body.value)
@@ -489,7 +490,7 @@ async fn list_cluster_events(
     _user: AuthUser,
     Path(cluster_id): Path<i64>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, cluster_id, level, type, description, created_at
          FROM cluster_events WHERE cluster_id = $1 ORDER BY created_at DESC LIMIT 200",
     )
@@ -518,7 +519,7 @@ async fn create_cluster_event(
     Json(body): Json<ClusterEventReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO cluster_events (cluster_id, entity_type, level, type, description) VALUES ($1, 'cluster', $2, $3, $4) RETURNING id",
     )
     .bind(cluster_id)

@@ -1,13 +1,10 @@
-//! Minimal pure-Rust AWS Signature Version 4 signer for ECR & S3 over `reqwest`.
-//! Eliminates monolithic `aws-sdk-*` crate bundles completely.
+//! Minimal pure-Rust AWS Signature Version 4 signer for ECR & S3 over `reqwest` + `ring`.
+//! Eliminates monolithic `aws-sdk-*` crate bundles and duplicate `sha2`/`hmac` crates completely.
 
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use ring::{digest, hmac};
 
 use crate::to_hex;
-
-type HmacSha256 = Hmac<Sha256>;
 
 pub struct SigV4Input<'a> {
     pub method: &'a str,
@@ -30,17 +27,12 @@ pub struct SigV4Headers {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    to_hex(&hasher.finalize())
+    to_hex(digest::digest(&digest::SHA256, data).as_ref())
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    // HMAC-SHA256 accepts keys of any length; `new_from_slice` cannot fail for SHA-256.
-    #[allow(clippy::expect_used)]
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts any key length");
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
+    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::sign(&k, data).as_ref().to_vec()
 }
 
 /// Computes AWS SigV4 `Authorization`, `x-amz-date`, and `x-amz-content-sha256` headers.
@@ -135,6 +127,10 @@ mod tests {
         });
 
         assert_eq!(headers.x_amz_date, "20261231T000000Z");
+        assert_eq!(
+            headers.x_amz_content_sha256,
+            "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        );
         assert!(headers.authorization.starts_with(
             "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/ecr/aws4_request,"
         ));
@@ -142,6 +138,16 @@ mod tests {
             headers
                 .authorization
                 .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-target")
+        );
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc_4231_vector_1() {
+        // RFC 4231 Test Case 1: key = 20 bytes of 0x0b, data = "Hi There"
+        let sig = to_hex(&hmac_sha256(&[0x0bu8; 20], b"Hi There"));
+        assert_eq!(
+            sig,
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
     }
 }

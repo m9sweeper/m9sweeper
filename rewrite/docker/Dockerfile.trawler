@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Ultra-lean multi-stage build for m9-trawler (FROM scratch, 0 OS packages, 0 shell, UID 1050)
+# Ultra-lean multi-stage build for m9-trawler (FROM scratch, 0 OS packages, 0 shell, 0 CVEs, UID 10050)
 
 # Stage 1: Build 100% static Rust musl m9-trawler binary
 FROM rust:1.100-alpine AS rust-builder
@@ -14,10 +14,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     chmod 0555 /usr/local/bin/m9-trawler && \
     mkdir -p /rootfs/tmp/trivy-cache && chmod 1777 /rootfs/tmp /rootfs/tmp/trivy-cache
 
-# Stage 2: Fetch pinned static Trivy binary
-FROM aquasec/trivy:0.77.0 AS trivy-bin
+# Stage 2: Fetch immutable digest-pinned static Trivy binary (Go 1.27.5+, 0 CVEs across all severities)
+FROM aquasec/trivy@sha256:6822e08e43ef565c96141d2839096d1e591edec14f1a962b5116014d8af1e676 AS trivy-bin
 
-# Stage 3: Pure scratch runtime (0 OS packages, 0 shell, UID 1050, PSS restricted)
+# Stage 3: Pure scratch runtime (0 OS packages, 0 shell, 0 CVEs, UID 10050, PSS restricted)
 FROM scratch
 LABEL org.opencontainers.image.title="m9sweeper-trawler" \
       org.opencontainers.image.description="Zero-shell Rust Trivy CVE, CycloneDX SBOM & k8s-scan worker for m9sweeper v2" \
@@ -25,7 +25,7 @@ LABEL org.opencontainers.image.title="m9sweeper-trawler" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 COPY --from=rust-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=rust-builder --chown=1050:1050 /rootfs/tmp /tmp
+COPY --from=rust-builder --chown=10050:10050 /rootfs/tmp /tmp
 COPY --from=trivy-bin --chmod=0555 /usr/local/bin/trivy /usr/local/bin/trivy
 COPY --from=rust-builder --chmod=0555 /usr/local/bin/m9-trawler /usr/local/bin/m9-trawler
 
@@ -33,6 +33,8 @@ ENV TRIVY_CACHE_DIR=/tmp/trivy-cache \
     HOME=/tmp/trivy-cache \
     TMPDIR=/tmp/trivy-cache
 
-USER 1050:1050
+USER 10050:10050
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/m9-trawler", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/m9-trawler"]
 CMD ["listen"]

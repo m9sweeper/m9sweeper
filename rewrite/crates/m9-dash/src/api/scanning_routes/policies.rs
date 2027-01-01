@@ -3,6 +3,7 @@
 //! Mutations require `ADMIN` or `SUPER_ADMIN` authority and record immutable
 //! entries in `audit_logs`.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -11,7 +12,6 @@ use axum::{
 use m9_shared::auth::Authority;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{
     auth::{AuthUser, record_audit},
@@ -86,7 +86,7 @@ const fn default_temp_days() -> i32 {
     14
 }
 
-fn map_scanner_row(r: &sqlx::postgres::PgRow) -> AppResult<Value> {
+fn map_scanner_row(r: &crate::db::postgres::PgRow) -> AppResult<Value> {
     Ok(json!({
         "id": r.try_get::<i64, _>("id")?,
         "policyId": r.try_get::<i64, _>("policy_id")?,
@@ -103,7 +103,7 @@ async fn list_policies(
     State(state): State<AppState>,
     _user: AuthUser,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, name, description, enabled, enforcement, new_scan_grace_period,
                 rescan_grace_period, temp_exception_enabled, temp_exception_days
          FROM policies WHERE deleted_at IS NULL ORDER BY id",
@@ -135,7 +135,7 @@ async fn create_policy(
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
     let mut tx = state.db.begin().await?;
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO policies (name, description, enabled, enforcement, new_scan_grace_period,
                                rescan_grace_period, temp_exception_enabled, temp_exception_days)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
@@ -152,7 +152,7 @@ async fn create_policy(
     .await?;
 
     for s in &body.scanners {
-        sqlx::query(
+        crate::db::query(
             "INSERT INTO scanners (policy_id, name, type, enabled, required, vulnerability_settings)
              VALUES ($1, $2, $3, $4, $5, $6)",
         )
@@ -187,7 +187,7 @@ async fn update_policy(
     Json(body): Json<PolicyCreateReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE policies
          SET name = $1, description = $2, enabled = $3, enforcement = $4,
              new_scan_grace_period = $5, rescan_grace_period = $6,
@@ -224,7 +224,7 @@ async fn delete_policy(
     Path(policy_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query("UPDATE policies SET deleted_at = NOW() WHERE id = $1")
+    crate::db::query("UPDATE policies SET deleted_at = NOW() WHERE id = $1")
         .bind(policy_id)
         .execute(&state.db)
         .await?;
@@ -245,7 +245,7 @@ async fn list_scanners(
     State(state): State<AppState>,
     _user: AuthUser,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, policy_id, name, type, enabled, required, vulnerability_settings
          FROM scanners WHERE deleted_at IS NULL ORDER BY id",
     )
@@ -264,7 +264,7 @@ async fn list_policy_scanners(
     _user: AuthUser,
     Path(policy_id): Path<i64>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, policy_id, name, type, enabled, required, vulnerability_settings
          FROM scanners WHERE policy_id = $1 AND deleted_at IS NULL ORDER BY id",
     )
@@ -285,7 +285,7 @@ async fn create_scanner(
     Json(body): Json<StandaloneScannerReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO scanners (policy_id, name, type, enabled, required, vulnerability_settings)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
     )
@@ -308,7 +308,7 @@ async fn update_scanner(
     Json(body): Json<StandaloneScannerReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE scanners SET name = $1, type = $2, enabled = $3, required = $4, vulnerability_settings = $5, updated_at = NOW()
          WHERE id = $6 AND deleted_at IS NULL",
     )
@@ -330,7 +330,7 @@ async fn delete_scanner(
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    sqlx::query("UPDATE scanners SET deleted_at = NOW() WHERE id = $1")
+    crate::db::query("UPDATE scanners SET deleted_at = NOW() WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await?;

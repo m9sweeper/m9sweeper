@@ -1,6 +1,7 @@
 //! Synced Kubernetes workload inventory endpoints (namespaces, deployments,
 //! pods, pod container breakdown, running images, and historical snapshots).
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -8,7 +9,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{
     auth::AuthUser,
@@ -31,7 +31,7 @@ async fn list_namespaces(
     _user: AuthUser,
     Query(q): Query<InventoryQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, cluster_id, name, compliant, updated_at
          FROM kubernetes_namespaces
          WHERE ($1::BIGINT IS NULL OR cluster_id = $1) ORDER BY name",
@@ -57,7 +57,7 @@ async fn list_namespaces_history(
     _user: AuthUser,
     Query(q): Query<InventoryQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, cluster_id, name, compliant, saved_date
          FROM history_kubernetes_namespaces
          WHERE ($1::BIGINT IS NULL OR cluster_id = $1)
@@ -88,7 +88,7 @@ async fn count_namespaces(
     Path(cluster_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM kubernetes_namespaces WHERE cluster_id = $1")
+        crate::db::query_scalar("SELECT COUNT(*) FROM kubernetes_namespaces WHERE cluster_id = $1")
             .bind(cluster_id)
             .fetch_one(&state.db)
             .await?;
@@ -101,7 +101,7 @@ async fn list_deployments(
     _user: AuthUser,
     Query(q): Query<InventoryQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, cluster_id, namespace, name, k8s_uid, compliant
          FROM kubernetes_deployments
          WHERE ($1::BIGINT IS NULL OR cluster_id = $1)
@@ -133,7 +133,7 @@ async fn list_pods(
     Query(q): Query<InventoryQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
     let search_like = q.search.map(|s| format!("%{}%", s.trim()));
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, cluster_id, namespace, name, pod_status, compliant
          FROM kubernetes_pods
          WHERE ($1::BIGINT IS NULL OR cluster_id = $1)
@@ -167,7 +167,7 @@ async fn get_pod_detail(
     Path(pod_id): Path<String>,
     Query(q): Query<InventoryQuery>,
 ) -> AppResult<Json<Value>> {
-    let r = sqlx::query(
+    let r = crate::db::query(
         "SELECT id, cluster_id, namespace, name, pod_status, compliant
          FROM kubernetes_pods
          WHERE (name = $1 OR id::TEXT = $1)
@@ -182,7 +182,7 @@ async fn get_pod_detail(
     .await?
     .ok_or_else(|| AppError::NotFound("pod not found".into()))?;
     let pid: i64 = r.try_get("id")?;
-    let img_rows = sqlx::query(
+    let img_rows = crate::db::query(
         "SELECT pi.container_name, pi.container_type, i.id AS image_id, i.url, i.name, i.tag, i.critical_issues, i.major_issues
          FROM pod_images pi
          JOIN images i ON i.id = pi.image_id
@@ -221,7 +221,7 @@ async fn pods_summary(
     _user: AuthUser,
     Query(q): Query<InventoryQuery>,
 ) -> AppResult<Json<Value>> {
-    let row = sqlx::query(
+    let row = crate::db::query(
         "SELECT COUNT(*) FILTER (WHERE compliant = TRUE) AS compliant,
                 COUNT(*) FILTER (WHERE compliant = FALSE) AS non_compliant
          FROM kubernetes_pods WHERE ($1::BIGINT IS NULL OR cluster_id = $1)",
@@ -251,7 +251,7 @@ async fn list_k8s_images(
     _user: AuthUser,
     Query(q): Query<InventoryQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, cluster_id, url, name, tag, critical_issues, major_issues, medium_issues, low_issues, last_scanned
          FROM images
          WHERE running_in_cluster = TRUE AND deleted_at IS NULL

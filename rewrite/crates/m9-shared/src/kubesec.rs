@@ -34,27 +34,30 @@ pub struct KubesecScanResult {
 /// Scores one or more YAML/JSON Kubernetes manifests (supports multi-document `---` YAML).
 pub fn score_manifest(raw_yaml_or_json: &str, file_name: &str) -> Vec<KubesecScanResult> {
     let mut results = Vec::new();
-    for doc in serde_yaml_ng::Deserializer::from_str(raw_yaml_or_json) {
-        let value: Result<Value, _> = Deserialize::deserialize(doc);
-        match value {
-            Ok(Value::Null) => continue,
-            Ok(v) => results.push(score_k8s_object(&v, file_name)),
-            Err(err) => results.push(KubesecScanResult {
-                object: "Invalid/Manifest".to_string(),
-                valid: false,
-                file_name: file_name.to_string(),
-                score: 0,
-                scoring: KubesecScoring {
-                    critical: vec![KubesecItem {
-                        id: "InvalidYAML".to_string(),
-                        selector: ".".to_string(),
-                        reason: format!("Failed to parse manifest: {err}"),
-                        points: 0,
-                    }],
-                    ..Default::default()
-                },
-            }),
+    match crate::yaml::parse_yaml_documents(raw_yaml_or_json) {
+        Ok(docs) => {
+            for v in docs {
+                if v.is_null() {
+                    continue;
+                }
+                results.push(score_k8s_object(&v, file_name));
+            }
         }
+        Err(err) => results.push(KubesecScanResult {
+            object: "Invalid/Manifest".to_string(),
+            valid: false,
+            file_name: file_name.to_string(),
+            score: 0,
+            scoring: KubesecScoring {
+                critical: vec![KubesecItem {
+                    id: "InvalidYAML".to_string(),
+                    selector: ".".to_string(),
+                    reason: format!("Failed to parse manifest: {err}"),
+                    points: 0,
+                }],
+                ..Default::default()
+            },
+        }),
     }
     if results.is_empty() {
         results.push(KubesecScanResult {

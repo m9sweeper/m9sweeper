@@ -21,9 +21,9 @@ spec:
       serviceAccountName: {{ .Release.Name }}-dash
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1050
-        runAsGroup: 1050
-        fsGroup: 1050
+        runAsUser: 10050
+        runAsGroup: 10050
+        fsGroup: 10050
         seccompProfile:
           type: RuntimeDefault
       initContainers:
@@ -61,6 +61,8 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.dash.resources | nindent 12 }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp

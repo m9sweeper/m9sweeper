@@ -1,6 +1,7 @@
 //! CIS Kubernetes Benchmark (`kube-bench`) and Cluster Pentest (`trivy k8s` + legacy
 //! `kube-hunter`) ingestion and retrieval endpoints.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -8,7 +9,6 @@ use axum::{
 };
 use m9_shared::{auth::Authority, trivy};
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{
     auth::AuthUser,
@@ -27,7 +27,7 @@ async fn ingest_kube_bench(
     let totals = payload.get("Totals").cloned().unwrap_or_else(
         || json!({ "total_pass": 0, "total_fail": 0, "total_warn": 0, "total_info": 0 }),
     );
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO kube_bench (cluster_id, results_json, results_summary)
          VALUES ($1, $2, $3) RETURNING id",
     )
@@ -45,7 +45,7 @@ async fn list_kube_bench_reports(
     _user: AuthUser,
     Path(cluster_id): Path<i64>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, results_summary, created_at FROM kube_bench WHERE cluster_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 50",
     )
     .bind(cluster_id)
@@ -70,7 +70,7 @@ async fn get_kube_bench_report(
     _user: AuthUser,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
-    let r = sqlx::query(
+    let r = crate::db::query(
         "SELECT id, cluster_id, results_json, results_summary, created_at FROM kube_bench WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(id)
@@ -95,7 +95,7 @@ async fn delete_kube_bench_report(
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin])?;
-    sqlx::query("UPDATE kube_bench SET deleted_at = NOW() WHERE id = $1")
+    crate::db::query("UPDATE kube_bench SET deleted_at = NOW() WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await?;
@@ -123,7 +123,7 @@ async fn ingest_cluster_pentest(
         "vulnerabilities": parsed.vulnerabilities
     });
 
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO kube_hunter (cluster_id, uuid, nodes, services, vulnerabilities)
          VALUES ($1, $2, '[]'::jsonb, '[]'::jsonb, $3) RETURNING id",
     )
@@ -142,7 +142,7 @@ async fn list_cluster_pentest_reports(
     _user: AuthUser,
     Path(cluster_id): Path<i64>,
 ) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, uuid, vulnerabilities, created_at FROM kube_hunter WHERE cluster_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 50",
     )
     .bind(cluster_id)

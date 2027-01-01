@@ -23,7 +23,7 @@ use crate::{
 
 /// Resolves a live [`K8sClient`] for `cluster_id` using its encrypted kubeconfig or in-cluster ServiceAccount.
 async fn cluster_k8s_client(state: &AppState, cluster_id: i64) -> AppResult<K8sClient> {
-    let enc: Option<String> = sqlx::query_scalar(
+    let enc: Option<String> = crate::db::query_scalar(
         "SELECT kube_config_encrypted FROM clusters WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(cluster_id)
@@ -115,7 +115,7 @@ async fn deploy_gatekeeper_template(
             AppError::BadRequest("OPA Gatekeeper CRDs not installed in cluster".into())
         })?;
     let manifest = if let Some(yaml) = body.get("yaml").and_then(Value::as_str) {
-        serde_yaml_ng::from_str::<Value>(yaml)
+        m9_shared::yaml::parse_yaml(yaml)
             .map_err(|e| AppError::BadRequest(format!("invalid ConstraintTemplate YAML: {e}")))?
     } else {
         body

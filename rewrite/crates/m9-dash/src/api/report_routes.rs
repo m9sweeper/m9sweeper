@@ -4,6 +4,7 @@
 //! All reporting routes enforce `user.require_human()?` so machine service keys
 //! cannot exfiltrate org-wide vulnerability reports.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Query, State},
@@ -13,7 +14,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{auth::AuthUser, error::AppResult, state::AppState};
 
@@ -39,7 +39,7 @@ async fn vulnerability_export(
 ) -> AppResult<Json<Vec<Value>>> {
     user.require_human()?;
     let limit = q.limit.clamp(1, 500);
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT i.id AS image_id, i.cluster_id, i.url, i.name, i.tag, i.running_in_cluster,
                 iss.type AS cve, iss.severity, iss.is_fixable, iss.package_name, iss.installed_version, iss.fixed_version
          FROM images i
@@ -76,7 +76,7 @@ async fn vulnerability_export_csv(
     Query(q): Query<ReportQuery>,
 ) -> AppResult<impl IntoResponse> {
     user.require_human()?;
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT i.url, i.name, i.tag, iss.type AS cve, iss.severity, iss.is_fixable, iss.package_name, iss.installed_version, iss.fixed_version
          FROM images i
          JOIN image_scan_results r ON r.image_id = i.id
@@ -118,7 +118,7 @@ async fn running_vulnerabilities(
     Query(q): Query<ReportQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
     user.require_human()?;
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, cluster_id, url, name, tag, critical_issues, major_issues, medium_issues, low_issues, negligible_issues, last_scanned
          FROM images
          WHERE running_in_cluster = TRUE AND deleted_at IS NULL
@@ -152,7 +152,7 @@ async fn worst_images(
 ) -> AppResult<Json<Vec<Value>>> {
     user.require_human()?;
     let limit = q.limit.clamp(1, 50);
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, cluster_id, url, name, tag, critical_issues, major_issues, medium_issues, low_issues
          FROM images
          WHERE deleted_at IS NULL AND ($1::BIGINT IS NULL OR cluster_id = $1)
@@ -184,7 +184,7 @@ async fn historical_vulnerabilities(
     Query(q): Query<ReportQuery>,
 ) -> AppResult<Json<Vec<Value>>> {
     user.require_human()?;
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT h.saved_date,
                 COALESCE(SUM(i.critical_issues), 0)::BIGINT AS critical,
                 COALESCE(SUM(i.major_issues), 0)::BIGINT AS major,
@@ -220,7 +220,7 @@ async fn vulnerability_difference(
     user.require_human()?;
     let start = q.start_date.unwrap_or_default();
     let end = q.end_date.unwrap_or_default();
-    let row = sqlx::query(
+    let row = crate::db::query(
         "SELECT COALESCE(SUM(critical_issues), 0)::BIGINT AS critical,
                 COALESCE(SUM(major_issues), 0)::BIGINT AS major,
                 COALESCE(SUM(medium_issues), 0)::BIGINT AS medium,
@@ -237,7 +237,7 @@ async fn vulnerability_difference(
     let cur_low: i64 = row.try_get("low")?;
 
     // Compute real added/fixed/persisted CVEs between earliest & latest scan per image
-    let scan_pairs = sqlx::query(
+    let scan_pairs = crate::db::query(
         "WITH ranked AS (
             SELECT sr.id, sr.image_id, i.url || '/' || i.name || ':' || i.tag AS image_ref,
                    ROW_NUMBER() OVER (PARTITION BY sr.image_id ORDER BY sr.finished_at ASC) AS rn_first,
@@ -267,14 +267,14 @@ async fn vulnerability_difference(
         let first_id: i64 = pair.try_get("first_id")?;
         let last_id: i64 = pair.try_get("last_id")?;
 
-        let first_rows = sqlx::query(
+        let first_rows = crate::db::query(
             "SELECT type, severity, package_name, fixed_version FROM image_scan_results_issues WHERE image_results_id = $1 LIMIT 500",
         )
         .bind(first_id)
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
-        let last_rows = sqlx::query(
+        let last_rows = crate::db::query(
             "SELECT type, severity, package_name, fixed_version FROM image_scan_results_issues WHERE image_results_id = $1 LIMIT 500",
         )
         .bind(last_id)
@@ -324,7 +324,7 @@ async fn vulnerability_difference(
     }
 
     // Multi-cluster posture comparison across all active clusters
-    let drift_rows = sqlx::query(
+    let drift_rows = crate::db::query(
         "SELECT c.id, c.name,
                 COUNT(DISTINCT i.id)::BIGINT AS images,
                 COALESCE(SUM(i.critical_issues), 0)::BIGINT AS critical,
@@ -378,7 +378,7 @@ async fn sarif_export(
     Query(q): Query<ReportQuery>,
 ) -> AppResult<impl IntoResponse> {
     user.require_human()?;
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT i.url || '/' || i.name || ':' || i.tag AS image_ref,
                 iss.type AS cve, iss.severity, iss.package_name,
                 iss.installed_version, iss.fixed_version, iss.description
@@ -469,13 +469,13 @@ async fn security_audit_report(
 ) -> AppResult<impl IntoResponse> {
     user.require_human()?;
     let cid = q.cluster_id.unwrap_or(1);
-    let cluster_name: String = sqlx::query_scalar("SELECT name FROM clusters WHERE id = $1")
+    let cluster_name: String = crate::db::query_scalar("SELECT name FROM clusters WHERE id = $1")
         .bind(cid)
         .fetch_optional(&state.db)
         .await?
         .unwrap_or_else(|| format!("Cluster #{cid}"));
 
-    let img_stats = sqlx::query(
+    let img_stats = crate::db::query(
         "SELECT COUNT(*)::BIGINT AS total_images,
                 COALESCE(SUM(critical_issues), 0)::BIGINT AS critical,
                 COALESCE(SUM(major_issues), 0)::BIGINT AS major,
@@ -493,14 +493,15 @@ async fn security_audit_report(
     let medium: i64 = img_stats.try_get("medium")?;
     let low: i64 = img_stats.try_get("low")?;
 
-    let falco_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM project_falco_logs WHERE cluster_id = $1")
-            .bind(cid)
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or(0);
+    let falco_count: i64 = crate::db::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM project_falco_logs WHERE cluster_id = $1",
+    )
+    .bind(cid)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
 
-    let pod_stats = sqlx::query(
+    let pod_stats = crate::db::query(
         "SELECT COUNT(*) FILTER (WHERE compliant = TRUE)::BIGINT AS compliant,
                 COUNT(*) FILTER (WHERE compliant = FALSE)::BIGINT AS non_compliant
          FROM kubernetes_pods WHERE cluster_id = $1",
@@ -511,7 +512,7 @@ async fn security_audit_report(
     let pods_compliant: i64 = pod_stats.try_get("compliant")?;
     let pods_noncompliant: i64 = pod_stats.try_get("non_compliant")?;
 
-    let worst_rows = sqlx::query(
+    let worst_rows = crate::db::query(
         "SELECT url, name, tag, critical_issues, major_issues, medium_issues, low_issues
          FROM images WHERE cluster_id = $1 AND deleted_at IS NULL
          ORDER BY critical_issues DESC, major_issues DESC LIMIT 10",
@@ -520,7 +521,7 @@ async fn security_audit_report(
     .fetch_all(&state.db)
     .await?;
 
-    let latest_bench: Option<Value> = sqlx::query_scalar(
+    let latest_bench: Option<Value> = crate::db::query_scalar(
         "SELECT results_summary FROM kube_bench WHERE cluster_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
     )
     .bind(cid)
@@ -529,7 +530,7 @@ async fn security_audit_report(
     .ok()
     .flatten();
 
-    let pentest_count: i64 = sqlx::query_scalar(
+    let pentest_count: i64 = crate::db::query_scalar(
         "SELECT COUNT(*)::BIGINT FROM kube_hunter WHERE cluster_id = $1 AND deleted_at IS NULL",
     )
     .bind(cid)
@@ -537,7 +538,7 @@ async fn security_audit_report(
     .await
     .unwrap_or(0);
 
-    let active_exceptions: i64 = sqlx::query_scalar(
+    let active_exceptions: i64 = crate::db::query_scalar(
         "SELECT COUNT(*)::BIGINT FROM exceptions WHERE status = 'active' AND deleted_at IS NULL",
     )
     .fetch_one(&state.db)

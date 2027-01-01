@@ -40,7 +40,7 @@ deny = [
     { name = "aws-sdk-ecr" },
     { name = "aws-sdk-s3" },
     { name = "aws-config" },
-    # Ban unnecessary heavy frameworks/proc-macro crates replaced by tiny std modules
+    # Ban unnecessary heavy/unsafe/deprecated crates replaced by lean in-house pure-Rust modules
     { name = "kube" },
     { name = "k8s-openapi" },
     { name = "jsonwebtoken" },
@@ -48,8 +48,17 @@ deny = [
     { name = "rust-embed" },
     { name = "prometheus-client" },
     { name = "clap" },
-    { name = "thiserror" },
     { name = "croner" },
+    { name = "lettre" },
+    { name = "ldap3" },
+    { name = "serde_yaml_ng" },
+    { name = "unsafe-libyaml" },
+    { name = "rustls-pemfile" },
+    { name = "chacha20poly1305" },
+    { name = "sqlx" },
+    { name = "sqlx-mysql" },
+    { name = "sqlx-sqlite" },
+    { name = "sqlx-macros" },
 ]
 
 [sources]

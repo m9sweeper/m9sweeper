@@ -20,9 +20,9 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1050
-        runAsGroup: 1050
-        fsGroup: 1050
+        runAsUser: 10050
+        runAsGroup: 10050
+        fsGroup: 10050
         seccompProfile:
           type: RuntimeDefault
       containers:

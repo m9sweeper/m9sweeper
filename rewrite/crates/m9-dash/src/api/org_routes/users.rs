@@ -7,6 +7,7 @@
 //!   and blocks any user from deactivating themselves or altering their own roles.
 //! - Deactivating a user or modifying another user's roles immediately revokes all active browser sessions.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -15,7 +16,6 @@ use axum::{
 use m9_shared::auth::Authority;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{
     auth::{AuthUser, record_audit},
@@ -136,7 +136,7 @@ pub fn validate_role_assignment(
 /// Lists all non-deleted users with their aggregated active authority IDs.
 async fn list_users(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Vec<Value>>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT u.id, u.first_name, u.last_name, u.email, u.phone, u.is_active, u.source_system,
                 COALESCE(ARRAY_AGG(ua.authority_id) FILTER (WHERE ua.active = TRUE), ARRAY[]::SMALLINT[]) AS roles
          FROM users u
@@ -169,7 +169,7 @@ async fn load_all_active_users(
     user: AuthUser,
 ) -> AppResult<Json<Vec<Value>>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, first_name, last_name, email FROM users WHERE is_active = TRUE AND deleted_at IS NULL ORDER BY email",
     )
     .fetch_all(&state.db)
@@ -193,7 +193,7 @@ async fn get_user_by_id(
     Path(user_id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let r = sqlx::query(
+    let r = crate::db::query(
         "SELECT u.id, u.first_name, u.last_name, u.email, u.phone, u.is_active, u.source_system,
                 COALESCE(ARRAY_AGG(ua.authority_id) FILTER (WHERE ua.active = TRUE), ARRAY[]::SMALLINT[]) AS roles
          FROM users u
@@ -241,7 +241,7 @@ async fn create_user(
         }
         _ => None,
     };
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO users (first_name, last_name, email, phone, password_hash, is_active, source_system)
          VALUES ($1, $2, $3, $4, $5, TRUE, 'local') RETURNING id",
     )
@@ -259,7 +259,7 @@ async fn create_user(
         body.authorities
     };
     for role_id in roles {
-        let _ = sqlx::query(
+        let _ = crate::db::query(
             "INSERT INTO user_authorities (user_id, authority_id, active) VALUES ($1, $2, TRUE) ON CONFLICT DO NOTHING",
         )
         .bind(id)
@@ -272,7 +272,7 @@ async fn create_user(
         let raw_token = generate_opaque_token();
         let token_hash = sha256_hex(&raw_token);
         let expires = chrono::Utc::now() + chrono::Duration::hours(24);
-        let _ = sqlx::query(
+        let _ = crate::db::query(
             "INSERT INTO password_resets (user_id, token_hash, purpose, expires_at) VALUES ($1, $2, 'activate', $3)",
         )
         .bind(id)
@@ -315,7 +315,7 @@ async fn update_user(
     Json(body): Json<UserUpdateReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let target_existing_roles: Vec<i16> = sqlx::query_scalar(
+    let target_existing_roles: Vec<i16> = crate::db::query_scalar(
         "SELECT authority_id FROM user_authorities WHERE user_id = $1 AND active = TRUE",
     )
     .bind(target_id)
@@ -330,7 +330,7 @@ async fn update_user(
         Some(body.is_active),
     )?;
 
-    sqlx::query(
+    crate::db::query(
         "UPDATE users SET first_name = $1, last_name = $2, phone = $3, is_active = $4, updated_at = NOW()
          WHERE id = $5 AND deleted_at IS NULL",
     )
@@ -343,12 +343,12 @@ async fn update_user(
     .await?;
 
     if !body.authorities.is_empty() {
-        sqlx::query("UPDATE user_authorities SET active = FALSE WHERE user_id = $1")
+        crate::db::query("UPDATE user_authorities SET active = FALSE WHERE user_id = $1")
             .bind(target_id)
             .execute(&state.db)
             .await?;
         for role_id in &body.authorities {
-            sqlx::query(
+            crate::db::query(
                 "INSERT INTO user_authorities (user_id, authority_id, active) VALUES ($1, $2, TRUE)
                  ON CONFLICT (user_id, authority_id) DO UPDATE SET active = TRUE",
             )
@@ -360,7 +360,7 @@ async fn update_user(
     }
 
     if !body.is_active || (!body.authorities.is_empty() && target_id != user.id) {
-        let _ = sqlx::query(
+        let _ = crate::db::query(
             "UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
         )
         .bind(target_id)
@@ -393,7 +393,7 @@ async fn update_own_profile(
     Json(body): Json<ProfileUpdateReq>,
 ) -> AppResult<Json<Value>> {
     user.require_human()?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE users SET first_name = $1, last_name = $2, phone = $3, updated_at = NOW() WHERE id = $4",
     )
     .bind(body.first_name.trim())

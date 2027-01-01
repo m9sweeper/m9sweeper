@@ -52,7 +52,7 @@ struct InfoResponse {
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+    let ok = crate::db::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(&state.db)
         .await
         .is_ok();

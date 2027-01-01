@@ -14,10 +14,13 @@ use std::time::Duration;
 use m9_shared::image_ref::ImageRef;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tracing_subscriber::{EnvFilter, fmt};
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::fmt;
 use uuid::Uuid;
 
-use crate::trivy_exec::{run_trivy_image_scan, run_trivy_k8s_scan, run_trivy_sbom_scan};
+use crate::trivy_exec::{
+    run_trivy_healthcheck, run_trivy_image_scan, run_trivy_k8s_scan, run_trivy_sbom_scan,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -231,10 +234,31 @@ async fn run_k8s_scan(
 #[tokio::main]
 async fn main() -> ExitCode {
     let debug = std::env::var("DEBUG").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let default_level = if debug { "debug" } else { "info" };
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
-    fmt().with_env_filter(filter).json().init();
+    let default_level = if debug {
+        LevelFilter::DEBUG
+    } else {
+        LevelFilter::INFO
+    };
+    let level = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|raw| {
+            raw.split(',')
+                .filter_map(|d| {
+                    let s = d.rsplit_once('=').map_or(d, |(_, l)| l).trim();
+                    match s.to_ascii_lowercase().as_str() {
+                        "off" => Some(LevelFilter::OFF),
+                        "error" => Some(LevelFilter::ERROR),
+                        "warn" => Some(LevelFilter::WARN),
+                        "info" => Some(LevelFilter::INFO),
+                        "debug" => Some(LevelFilter::DEBUG),
+                        "trace" => Some(LevelFilter::TRACE),
+                        _ => None,
+                    }
+                })
+                .max()
+        })
+        .unwrap_or(default_level);
+    fmt().with_max_level(level).json().init();
 
     let Ok(http) = reqwest::Client::builder()
         .user_agent(format!("m9-trawler/{}", m9_shared::APP_VERSION))
@@ -281,8 +305,15 @@ async fn main() -> ExitCode {
                 .unwrap_or(1);
             run_k8s_scan(&http, &dash_url, &api_key, cluster_id).await
         }
+        Some("healthcheck") => match run_trivy_healthcheck().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                tracing::error!(error = %err, "m9-trawler healthcheck failed");
+                ExitCode::from(1)
+            }
+        },
         Some("--help" | "-h" | "help") => {
-            println!("Usage: m9-trawler [listen | scan <image_url> | k8s-scan]");
+            println!("Usage: m9-trawler [listen | scan <image_url> | k8s-scan | healthcheck]");
             ExitCode::SUCCESS
         }
         Some(other) => {

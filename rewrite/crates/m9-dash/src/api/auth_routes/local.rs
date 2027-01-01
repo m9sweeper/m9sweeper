@@ -7,6 +7,7 @@
 //! - Password reset & activation tokens are claimed atomically via `UPDATE ... RETURNING`
 //!   to eliminate TOCTOU replay races, and password reset never reactivates admin-disabled accounts.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::State,
@@ -18,7 +19,6 @@ use chrono::{Duration, Utc};
 use m9_shared::auth::Authority;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use super::{build_auth_cookie, create_session_cookie};
 use crate::{
@@ -74,7 +74,7 @@ async fn check_status(
 ) -> Json<CheckStatusResponse> {
     if let Some(token) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
         let hash = sha256_hex(&token);
-        if let Ok(Some(uid)) = sqlx::query_scalar::<_, i64>(
+        if let Ok(Some(uid)) = crate::db::query_scalar::<_, i64>(
             "SELECT user_id FROM sessions WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()",
         )
         .bind(hash)
@@ -96,7 +96,7 @@ async fn check_status(
 
 /// Lists active login methods shown on the public login page (Local + active SSO/LDAP providers).
 async fn available_providers(State(state): State<AppState>) -> AppResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, auth_name, auth_type, provider_type, is_redirectable
          FROM external_auth_config WHERE is_active = TRUE AND deleted_at IS NULL ORDER BY id",
     )
@@ -128,7 +128,7 @@ async fn list_authorities(
     user: AuthUser,
 ) -> AppResult<Json<Vec<Value>>> {
     user.require_any(&[Authority::SuperAdmin, Authority::Admin])?;
-    let rows = sqlx::query("SELECT id, type FROM authority_levels ORDER BY id")
+    let rows = crate::db::query("SELECT id, type FROM authority_levels ORDER BY id")
         .fetch_all(&state.db)
         .await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -160,7 +160,7 @@ async fn local_login(
         ));
     }
 
-    let row = sqlx::query(
+    let row = crate::db::query(
         "SELECT id, password_hash FROM users
          WHERE LOWER(email) = LOWER($1) AND source_system = 'local' AND is_active = TRUE AND deleted_at IS NULL",
     )
@@ -194,7 +194,7 @@ async fn local_login(
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> AppResult<impl IntoResponse> {
     if let Some(token) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
         let hash = sha256_hex(&token);
-        let _ = sqlx::query("UPDATE sessions SET revoked_at = NOW() WHERE token_hash = $1")
+        let _ = crate::db::query("UPDATE sessions SET revoked_at = NOW() WHERE token_hash = $1")
             .bind(hash)
             .execute(&state.db)
             .await;
@@ -222,7 +222,7 @@ async fn change_password(
         ));
     }
     let stored: Option<String> =
-        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+        crate::db::query_scalar("SELECT password_hash FROM users WHERE id = $1")
             .bind(user.id)
             .fetch_one(&state.db)
             .await?;
@@ -237,15 +237,17 @@ async fn change_password(
         ));
     }
     let new_hash = hash_password(&body.new_password)?;
-    sqlx::query("UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2")
+    crate::db::query("UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2")
         .bind(new_hash)
         .bind(user.id)
         .execute(&state.db)
         .await?;
-    sqlx::query("UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL")
-        .bind(user.id)
-        .execute(&state.db)
-        .await?;
+    crate::db::query(
+        "UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user.id)
+    .execute(&state.db)
+    .await?;
     Ok(Json(json!({ "changed": true })))
 }
 
@@ -254,7 +256,7 @@ async fn request_password_reset(
     State(state): State<AppState>,
     Json(body): Json<ResetPasswordEmailRequest>,
 ) -> Json<Value> {
-    if let Ok(Some(uid)) = sqlx::query_scalar::<_, i64>(
+    if let Ok(Some(uid)) = crate::db::query_scalar::<_, i64>(
         "SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND source_system = 'local' AND is_active = TRUE AND deleted_at IS NULL",
     )
     .bind(body.email.trim())
@@ -264,7 +266,7 @@ async fn request_password_reset(
         let raw_token = generate_opaque_token();
         let token_hash = sha256_hex(&raw_token);
         let expires = Utc::now() + Duration::hours(1);
-        let _ = sqlx::query(
+        let _ = crate::db::query(
             "INSERT INTO password_resets (user_id, token_hash, purpose, expires_at) VALUES ($1, $2, 'reset', $3)",
         )
         .bind(uid)
@@ -305,7 +307,7 @@ async fn apply_token_password(
     let mut tx = state.db.begin().await?;
 
     // Atomically claim the single-use token (eliminates TOCTOU replay window)
-    let user_id: i64 = sqlx::query_scalar(
+    let user_id: i64 = crate::db::query_scalar(
         "UPDATE password_resets
          SET used_at = NOW()
          WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > NOW()
@@ -319,7 +321,7 @@ async fn apply_token_password(
 
     let pw_hash = hash_password(new_password)?;
     let updated = if expected_type == "activate" {
-        sqlx::query(
+        crate::db::query(
             "UPDATE users SET password_hash = $1, is_active = TRUE, updated_at = NOW()
              WHERE id = $2 AND source_system = 'local' AND deleted_at IS NULL",
         )
@@ -329,7 +331,7 @@ async fn apply_token_password(
         .await?
     } else {
         // Password reset must NOT reactivate an admin-deactivated account
-        sqlx::query(
+        crate::db::query(
             "UPDATE users SET password_hash = $1, updated_at = NOW()
              WHERE id = $2 AND source_system = 'local' AND is_active = TRUE AND deleted_at IS NULL",
         )
@@ -345,10 +347,12 @@ async fn apply_token_password(
         ));
     }
 
-    sqlx::query("UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    crate::db::query(
+        "UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
 
     tx.commit().await?;
     Ok(Json(json!({ "updated": true })))

@@ -3,6 +3,7 @@
 //! Only the SHA-256 hash and public prefix are persisted in PostgreSQL; the full
 //! secret is revealed strictly once on creation.
 
+use crate::db::Row;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -11,7 +12,6 @@ use axum::{
 use m9_shared::auth::Authority;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::Row;
 
 use crate::{
     auth::{AuthUser, record_audit},
@@ -39,7 +39,7 @@ async fn list_api_keys(
     user: AuthUser,
 ) -> AppResult<Json<Vec<Value>>> {
     user.require_any(&[Authority::SuperAdmin])?;
-    let rows = sqlx::query(
+    let rows = crate::db::query(
         "SELECT id, name, key_prefix, user_id, is_active, last_used_at, created_at
          FROM api_keys WHERE deleted_at IS NULL ORDER BY id DESC",
     )
@@ -67,7 +67,7 @@ async fn get_api_key(
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin])?;
-    let r = sqlx::query(
+    let r = crate::db::query(
         "SELECT id, name, key_prefix, user_id, is_active, last_used_at, created_at
          FROM api_keys WHERE id = $1 AND deleted_at IS NULL",
     )
@@ -94,7 +94,7 @@ async fn create_api_key(
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin])?;
     let owner_id = body.user_id.unwrap_or(user.id);
-    let owner_exists: bool = sqlx::query_scalar(
+    let owner_exists: bool = crate::db::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND is_active = TRUE AND deleted_at IS NULL)",
     )
     .bind(owner_id)
@@ -106,7 +106,7 @@ async fn create_api_key(
         ));
     }
     let (prefix, full_secret, hash) = generate_api_key();
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = crate::db::query_scalar(
         "INSERT INTO api_keys (name, key_prefix, key_hash, user_id, is_active)
          VALUES ($1, $2, $3, $4, $5) RETURNING id",
     )
@@ -144,7 +144,7 @@ async fn update_api_key(
     Json(body): Json<ApiKeyCreateReq>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin])?;
-    sqlx::query(
+    crate::db::query(
         "UPDATE api_keys SET name = $1, is_active = $2, user_id = COALESCE($3, user_id), updated_at = NOW()
          WHERE id = $4 AND deleted_at IS NULL",
     )
@@ -173,7 +173,7 @@ async fn delete_api_key(
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     user.require_any(&[Authority::SuperAdmin])?;
-    sqlx::query("UPDATE api_keys SET deleted_at = NOW(), is_active = FALSE WHERE id = $1")
+    crate::db::query("UPDATE api_keys SET deleted_at = NOW(), is_active = FALSE WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await?;

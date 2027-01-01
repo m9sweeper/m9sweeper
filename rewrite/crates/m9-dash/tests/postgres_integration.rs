@@ -6,26 +6,29 @@
 const MIGRATION_0002: &str = include_str!("../migrations/0002_query_indexes.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_sbom_and_posture.sql");
 
+use sqlx_core::{query::query, query_scalar::query_scalar, raw_sql::raw_sql};
+use sqlx_postgres::PgPoolOptions;
+
 #[tokio::test]
 #[ignore = "requires live PostgreSQL 19 instance (DATABASE_URL)"]
 async fn live_postgres_schema_and_skip_locked_queue() {
     let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
         "postgres://m9sweeper:m9sweeper_dev_password@127.0.0.1:5432/m9sweeper".to_string()
     });
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = PgPoolOptions::new()
         .max_connections(5)
         .connect(&url)
         .await
         .expect("connect to live PostgreSQL 19");
 
-    let one: i32 = sqlx::query_scalar("SELECT 1")
+    let one: i32 = query_scalar("SELECT 1")
         .fetch_one(&pool)
         .await
         .expect("SELECT 1");
     assert_eq!(one, 1);
 
     // Ensure 0002_query_indexes is applied (idempotent IF NOT EXISTS)
-    let has_schema: bool = sqlx::query_scalar(
+    let has_schema: bool = query_scalar(
         "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = 'project_falco_logs')",
     )
     .fetch_one(&pool)
@@ -34,18 +37,18 @@ async fn live_postgres_schema_and_skip_locked_queue() {
     if !has_schema {
         return;
     }
-    sqlx::raw_sql(MIGRATION_0002)
+    raw_sql(MIGRATION_0002)
         .execute(&pool)
         .await
         .expect("apply 0002_query_indexes.sql");
-    sqlx::raw_sql(MIGRATION_0003)
+    raw_sql(MIGRATION_0003)
         .execute(&pool)
         .await
         .expect("apply 0003_sbom_and_posture.sql");
 
     // Validate every hot-path query uses an Index Scan / Index Only Scan / Bitmap Index Scan
     let mut tx = pool.begin().await.expect("begin tx");
-    sqlx::query("SET LOCAL enable_seqscan = off")
+    query("SET LOCAL enable_seqscan = off")
         .execute(&mut *tx)
         .await
         .expect("disable seqscan in tx");
@@ -165,8 +168,8 @@ async fn live_postgres_schema_and_skip_locked_queue() {
         ),
     ];
 
-    for (name, sql) in queries {
-        let lines: Vec<String> = sqlx::query_scalar(sql)
+    for &(name, sql) in queries {
+        let lines: Vec<String> = query_scalar(sql)
             .fetch_all(&mut *tx)
             .await
             .unwrap_or_else(|e| panic!("EXPLAIN failed for {name}: {e}"));

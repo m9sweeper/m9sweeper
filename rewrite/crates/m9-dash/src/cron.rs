@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
+use crate::db::PgPool;
 use chrono::Utc;
 use m9_shared::cron::CronSchedule;
-use sqlx::PgPool;
 
 use crate::{cli, state::AppState};
 
@@ -18,7 +18,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+    let acquired: bool = crate::db::query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(lock_id)
         .fetch_one(pool)
         .await
@@ -32,7 +32,7 @@ where
     }
     tracing::info!(job = name, "running scheduled job");
     f().await;
-    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+    let _ = crate::db::query("SELECT pg_advisory_unlock($1)")
         .bind(lock_id)
         .execute(pool)
         .await;

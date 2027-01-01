@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
+use crate::db::PgPool;
 use m9_shared::auth::Authority;
-use sqlx::PgPool;
 
 use crate::{
     crypto::{generate_api_key, hash_password, sha256_hex},
@@ -17,7 +17,7 @@ const MIGRATION_0003: &str = include_str!("../../migrations/0003_sbom_and_postur
 
 /// Applies all embedded SQL migrations in order, recording each applied version in `_m9_migrations`.
 pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
-    sqlx::query(
+    crate::db::query(
         "CREATE TABLE IF NOT EXISTS _m9_migrations (
             version TEXT PRIMARY KEY,
             applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -32,14 +32,14 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
         ("0003_sbom_and_posture", MIGRATION_0003),
     ] {
         let already: Option<String> =
-            sqlx::query_scalar("SELECT version FROM _m9_migrations WHERE version = $1")
+            crate::db::query_scalar("SELECT version FROM _m9_migrations WHERE version = $1")
                 .bind(version)
                 .fetch_optional(pool)
                 .await?;
 
         if already.is_none() {
-            sqlx::raw_sql(sql).execute(pool).await?;
-            sqlx::query("INSERT INTO _m9_migrations (version) VALUES ($1)")
+            crate::db::raw_sql(sql).execute(pool).await?;
+            crate::db::query("INSERT INTO _m9_migrations (version) VALUES ($1)")
                 .bind(version)
                 .execute(pool)
                 .await?;
@@ -53,7 +53,7 @@ pub async fn run_migrations(pool: &PgPool) -> AppResult<()> {
 /// Polls PostgreSQL for up to 60 seconds (30 × 2s) during pod/container startup.
 pub async fn wait_for_database(database_url: &str) -> AppResult<PgPool> {
     for attempt in 1..=30 {
-        match sqlx::postgres::PgPoolOptions::new()
+        match crate::db::postgres::PgPoolOptions::new()
             .max_connections(5)
             .connect(database_url)
             .await
@@ -77,7 +77,7 @@ pub async fn init_users_and_keys(pool: &PgPool) -> AppResult<()> {
     let password = std::env::var("DEFAULT_SUPER_ADMIN_PASSWORD")
         .unwrap_or_else(|_| "ChangeMeImmediately!2026".into());
 
-    let existing: Option<i64> = sqlx::query_scalar(
+    let existing: Option<i64> = crate::db::query_scalar(
         "SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND deleted_at IS NULL",
     )
     .bind(&email)
@@ -88,7 +88,7 @@ pub async fn init_users_and_keys(pool: &PgPool) -> AppResult<()> {
         id
     } else {
         let pw_hash = hash_password(&password)?;
-        let id: i64 = sqlx::query_scalar(
+        let id: i64 = crate::db::query_scalar(
             "INSERT INTO users (first_name, last_name, email, password_hash, is_active, source_system)
              VALUES ('Super', 'Admin', $1, $2, TRUE, 'local') RETURNING id",
         )
@@ -97,7 +97,7 @@ pub async fn init_users_and_keys(pool: &PgPool) -> AppResult<()> {
         .fetch_one(pool)
         .await?;
 
-        sqlx::query(
+        crate::db::query(
             "INSERT INTO user_authorities (user_id, authority_id, active) VALUES ($1, $2, TRUE) ON CONFLICT DO NOTHING",
         )
         .bind(id)
@@ -118,7 +118,7 @@ pub async fn init_users_and_keys(pool: &PgPool) -> AppResult<()> {
                 (p, sha256_hex(&seed_key))
             }
         };
-        let _ = sqlx::query(
+        let _ = crate::db::query(
             "INSERT INTO api_keys (name, key_prefix, key_hash, user_id, is_active)
              VALUES ('Trawler Service Key', $1, $2, $3, TRUE) ON CONFLICT (key_prefix) DO NOTHING",
         )
@@ -139,7 +139,7 @@ pub async fn seed_default_registries(pool: &PgPool) -> AppResult<()> {
         ("GitHub Container Registry", "ghcr.io", None),
         ("Kubernetes Container Registry", "registry.k8s.io", None),
     ] {
-        let reg_id: Option<i64> = sqlx::query_scalar(
+        let reg_id: Option<i64> = crate::db::query_scalar(
             "INSERT INTO docker_registries (name, hostname, login_required, auth_type)
              VALUES ($1, $2, FALSE, 'NONE')
              ON CONFLICT DO NOTHING RETURNING id",
@@ -150,7 +150,7 @@ pub async fn seed_default_registries(pool: &PgPool) -> AppResult<()> {
         .await?;
 
         if let (Some(id), Some(al)) = (reg_id, alias) {
-            let _ = sqlx::query(
+            let _ = crate::db::query(
                 "INSERT INTO docker_registry_aliases (docker_registry_id, alias) VALUES ($1, $2) ON CONFLICT DO NOTHING",
             )
             .bind(id)
@@ -169,7 +169,7 @@ pub async fn seed_default_cluster(pool: &PgPool) -> AppResult<()> {
     let cluster_name =
         std::env::var("INIT_CLUSTER_NAME").unwrap_or_else(|_| "default-cluster".into());
 
-    let group_id: i64 = match sqlx::query_scalar(
+    let group_id: i64 = match crate::db::query_scalar(
         "SELECT id FROM cluster_group WHERE LOWER(name) = LOWER($1) AND deleted_at IS NULL",
     )
     .bind(&group_name)
@@ -178,26 +178,27 @@ pub async fn seed_default_cluster(pool: &PgPool) -> AppResult<()> {
     {
         Some(id) => id,
         None => {
-            sqlx::query_scalar("INSERT INTO cluster_group (name) VALUES ($1) RETURNING id")
+            crate::db::query_scalar("INSERT INTO cluster_group (name) VALUES ($1) RETURNING id")
                 .bind(&group_name)
                 .fetch_one(pool)
                 .await?
         }
     };
 
-    let _ =
-        sqlx::query("INSERT INTO clusters (name, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-            .bind(&cluster_name)
-            .bind(group_id)
-            .execute(pool)
-            .await?;
+    let _ = crate::db::query(
+        "INSERT INTO clusters (name, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(&cluster_name)
+    .bind(group_id)
+    .execute(pool)
+    .await?;
 
     Ok(())
 }
 
 /// Transitions expired `active` exceptions (`end_date < CURRENT_DATE`) to `inactive`.
 pub async fn sync_exception_status(pool: &PgPool) -> AppResult<()> {
-    sqlx::query(
+    crate::db::query(
         "UPDATE exceptions SET status = 'inactive', updated_at = NOW()
          WHERE status = 'active' AND end_date IS NOT NULL AND end_date < CURRENT_DATE AND deleted_at IS NULL",
     )
@@ -208,7 +209,7 @@ pub async fn sync_exception_status(pool: &PgPool) -> AppResult<()> {
 
 /// Snapshots current cluster, namespace, and pod state into daily `history_kubernetes_*` tables.
 pub async fn populate_kubernetes_history(pool: &PgPool) -> AppResult<()> {
-    sqlx::query(
+    crate::db::query(
         "INSERT INTO history_kubernetes_clusters (cluster_id, name, saved_date)
          SELECT id, name, CURRENT_DATE FROM clusters WHERE deleted_at IS NULL
          ON CONFLICT (cluster_id, saved_date) DO NOTHING",
@@ -216,14 +217,14 @@ pub async fn populate_kubernetes_history(pool: &PgPool) -> AppResult<()> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    crate::db::query(
         "INSERT INTO history_kubernetes_namespaces (cluster_id, name, compliant, saved_date)
          SELECT cluster_id, name, compliant, CURRENT_DATE FROM kubernetes_namespaces",
     )
     .execute(pool)
     .await?;
 
-    sqlx::query(
+    crate::db::query(
         "INSERT INTO history_kubernetes_pods (cluster_id, namespace, name, pod_uid, pod_status, compliant, saved_date)
          SELECT cluster_id, namespace, name, pod_uid, pod_status, compliant, CURRENT_DATE FROM kubernetes_pods",
     )
@@ -238,7 +239,7 @@ pub async fn prune_retention(pool: &PgPool) -> AppResult<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(90);
-    let _ = sqlx::query(
+    let _ = crate::db::query(
         "DELETE FROM project_falco_logs WHERE id IN (
             SELECT id FROM project_falco_logs WHERE event_timestamp < NOW() - ($1 || ' days')::INTERVAL LIMIT 10000
          )",
