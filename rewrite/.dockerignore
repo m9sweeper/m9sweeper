@@ -1,0 +1,16 @@
+# Exclude build artifacts, host node_modules, tests, and local scratch files
+# from Docker build contexts (shrinks build context from >300 MB to <2 MB).
+.git
+.gitignore
+**/target/
+**/node_modules/
+**/dist/
+tests/
+scripts/
+docs/assets/
+specification/
+*.log
+*.png
+*.gif
+*.md
+!README.md

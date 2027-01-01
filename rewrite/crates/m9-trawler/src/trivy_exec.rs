@@ -142,6 +142,38 @@ pub async fn run_trivy_sbom_scan(
     }))
 }
 
+/// Runs `trivy k8s` rooted in the writable `/tmp/trivy-cache` directory so PSS-`restricted`
+/// `CronJob` pods (`readOnlyRootFilesystem: true`) succeed without writing to `/`.
+pub async fn run_trivy_k8s_scan() -> Result<String, String> {
+    let cache_dir = resolve_cache_dir();
+    let mut cmd = new_trivy_cmd(&cache_dir, &HashMap::new());
+    cmd.args([
+        "k8s",
+        "--report",
+        "all",
+        "--scanners",
+        "misconfig,rbac,vuln",
+        "--format",
+        "json",
+        "--cache-dir",
+        &cache_dir,
+        "--quiet",
+    ]);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("failed to invoke trivy k8s: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "trivy k8s exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

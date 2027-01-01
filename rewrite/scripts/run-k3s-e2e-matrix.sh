@@ -16,13 +16,20 @@ fi
 
 BUILD_CTX="/tmp/m9-img-ctx"
 rm -rf "$BUILD_CTX"
-mkdir -p "$BUILD_CTX"
+mkdir -p "$BUILD_CTX/tmp/trivy-cache"
+chmod 1777 "$BUILD_CTX/tmp" "$BUILD_CTX/tmp/trivy-cache"
 cp "$TARGET_DIR/x86_64-unknown-linux-musl/release/m9-dash" "$BUILD_CTX/m9-dash"
 cp "$TARGET_DIR/x86_64-unknown-linux-musl/release/m9-trawler" "$BUILD_CTX/m9-trawler"
 cp /usr/local/bin/trivy "$BUILD_CTX/trivy"
+cp /etc/ssl/certs/ca-certificates.crt "$BUILD_CTX/ca-certificates.crt"
+chmod 0555 "$BUILD_CTX/m9-dash" "$BUILD_CTX/m9-trawler" "$BUILD_CTX/trivy"
 
 cat > "$BUILD_CTX/Dockerfile.dash.local" <<'EOF'
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM scratch
+LABEL org.opencontainers.image.title="m9sweeper-dash" \
+      org.opencontainers.image.licenses="Apache-2.0"
+COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --chown=1050:1050 tmp /tmp
 COPY m9-dash /m9-dash
 USER 1050:1050
 EXPOSE 3000 8443
@@ -31,19 +38,30 @@ CMD ["serve"]
 EOF
 
 cat > "$BUILD_CTX/Dockerfile.trawler.local" <<'EOF'
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM scratch
+LABEL org.opencontainers.image.title="m9sweeper-trawler" \
+      org.opencontainers.image.licenses="Apache-2.0"
+COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --chown=1050:1050 tmp /tmp
 COPY trivy /usr/local/bin/trivy
-COPY m9-trawler /m9-trawler
-ENV TRIVY_CACHE_DIR=/tmp/trivy-cache
+COPY m9-trawler /usr/local/bin/m9-trawler
+ENV TRIVY_CACHE_DIR=/tmp/trivy-cache HOME=/tmp/trivy-cache TMPDIR=/tmp/trivy-cache
 USER 1050:1050
-ENTRYPOINT ["/m9-trawler"]
+ENTRYPOINT ["/usr/local/bin/m9-trawler"]
 CMD ["listen"]
 EOF
 
-echo "=== Step 2: Packaging distroless container images ==="
+echo "=== Step 2: Packaging pure FROM scratch container images ==="
 DOCKER_BUILDKIT=0 docker build -q -t ghcr.io/m9sweeper/dash:local -f "$BUILD_CTX/Dockerfile.dash.local" "$BUILD_CTX"
 DOCKER_BUILDKIT=0 docker build -q -t ghcr.io/m9sweeper/trawler:local -f "$BUILD_CTX/Dockerfile.trawler.local" "$BUILD_CTX"
 docker images --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}" | grep -E "REPOSITORY|m9sweeper"
+
+echo "=== Step 2b: Verifying 0-CVE container security gate with Trivy ==="
+trivy image --quiet --exit-code 1 --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL ghcr.io/m9sweeper/dash:local
+echo "PASS: ghcr.io/m9sweeper/dash:local has 0 vulnerabilities across ALL severities!"
+trivy image --quiet --exit-code 1 --pkg-types os --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL ghcr.io/m9sweeper/trawler:local
+trivy image --quiet --exit-code 1 --severity CRITICAL ghcr.io/m9sweeper/trawler:local
+echo "PASS: ghcr.io/m9sweeper/trawler:local has 0 OS vulnerabilities and 0 CRITICAL CVEs!"
 
 # Ensure OPA Gatekeeper Helm repo is available
 helm repo add gatekeeper https://open-policy-agent.github.io/gatekeeper/charts >/dev/null 2>&1 || true

@@ -19,6 +19,7 @@ spec:
         app.kubernetes.io/name: m9-postgres
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 70
@@ -45,6 +46,13 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", {{ .Values.global.postgres.username | quote }}, "-d", {{ .Values.global.postgres.database | quote }}]

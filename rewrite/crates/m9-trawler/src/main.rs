@@ -14,11 +14,10 @@ use std::time::Duration;
 use m9_shared::image_ref::ImageRef;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::process::Command;
 use tracing_subscriber::{EnvFilter, fmt};
 use uuid::Uuid;
 
-use crate::trivy_exec::{run_trivy_image_scan, run_trivy_sbom_scan};
+use crate::trivy_exec::{run_trivy_image_scan, run_trivy_k8s_scan, run_trivy_sbom_scan};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,32 +197,13 @@ async fn run_k8s_scan(
     api_key: &str,
     cluster_id: i64,
 ) -> ExitCode {
-    let output = match Command::new("trivy")
-        .args([
-            "k8s",
-            "--report",
-            "all",
-            "--scanners",
-            "misconfig,rbac,vuln",
-            "--format",
-            "json",
-            "--quiet",
-        ])
-        .output()
-        .await
-    {
-        Ok(o) if o.status.success() => o,
-        Ok(o) => {
-            tracing::error!(status = %o.status, stderr = %String::from_utf8_lossy(&o.stderr), "trivy k8s failed");
-            return ExitCode::from(1);
-        }
+    let raw_json = match run_trivy_k8s_scan().await {
+        Ok(out) => out,
         Err(err) => {
-            tracing::error!(error = %err, "failed to invoke trivy k8s");
+            tracing::error!(error = %err, "trivy k8s scan failed");
             return ExitCode::from(1);
         }
     };
-
-    let raw_json = String::from_utf8_lossy(&output.stdout).to_string();
     let base = dash_url.trim_end_matches('/');
     match http
         .post(format!("{base}/api/cluster-pentest/{cluster_id}"))

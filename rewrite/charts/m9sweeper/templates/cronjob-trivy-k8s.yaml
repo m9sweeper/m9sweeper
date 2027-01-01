@@ -24,10 +24,18 @@ spec:
               image: "{{ .Values.trawler.image.registry }}/{{ .Values.trawler.image.repository }}:{{ .Values.trawler.image.tag }}"
               args: ["k8s-scan"]
               env:
-                - name: M9SWEEPER_URL
+                - name: M9_DASH_URL
                   value: {{ .Values.global.baseUrl | quote }}
+                - name: M9_TRIVY_CACHE_DIR
+                  value: "/tmp/trivy-cache"
                 - name: CLUSTER_ID
                   value: {{ .Values.trivyK8s.clusterId | quote }}
+                {{- if .Values.global.apiKey }}
+                - name: M9_API_KEY
+                  value: {{ .Values.global.apiKey | quote }}
+                {{- end }}
+              resources:
+                {{- toYaml .Values.trawler.resources | nindent 16 }}
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -35,7 +43,7 @@ spec:
                   drop: ["ALL"]
               volumeMounts:
                 - name: trivy-cache
-                  mountPath: /var/cache/trivy
+                  mountPath: /tmp/trivy-cache
           volumes:
             - name: trivy-cache
               emptyDir: {}

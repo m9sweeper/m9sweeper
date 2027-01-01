@@ -60,8 +60,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 proptest = "1"
 
 [profile.release]
-lto = "thin"
+lto = true
 codegen-units = 1
-strip = "symbols"
+strip = true
 panic = "abort"
-opt-level = "s"
+opt-level = "z"
